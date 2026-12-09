@@ -4,6 +4,16 @@ All notable changes to the ZydecoDB server and official drivers are recorded
 here. Version numbers are unified across artifacts; see
 [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md#releases-and-tagging).
 
+## [1.5.0] - 2026-12-08
+
+- **Array update operators:** Added `$pull` and `$addToSet` to `UpdateOne`, `UpdateMany`, and `DocUpdateIfMatch` (standalone and inside transactions).
+- **Aggregation accumulators:** Added `$min`, `$max`, and `$avg` accumulators to `$group` with deterministic scalar comparison and `max_memory_bytes` accounting.
+- **Partial & sparse unique indexes:** Added `partialFilter` (`INDEX_PARTIAL_TAG = 0x03` wire trailer) and driver-level `sparse: true` across catalog, store (with per-index counter deltas), planner soundness gate (partial indexes skipped unless implied; excluded from `$lookup` equality index selection), and transactions.
+- **Atomic `ReturnDocument: After`:** Added `FLAG_RETURN_AFTER = 0x04` on `UpdatePayload` (`UpdateOne`, including upserts) to return the post-mutation `"document"` in `UpdateResult` (`multi: true` rejected).
+- **Put-if-absent (`DocInsert`):** Added `FLAG_IF_ABSENT = 0x02` on `DocPutPayload` for standalone `DocPut` and inside `WithTransaction` (stage-time and commit-time conflict validation).
+- **Bounded `$lookup` shaping & pipeline stages:** Added inner `projection`, `sort`, and `limit` to `$lookup` (both INLJ and Hash paths, slashing retained hash/memory bytes when excluding large blobs) and bounded `$project`, `$sort`, `$skip`, and `$limit` stages to `Aggregate` (raising `MAX_PIPELINE_STAGES` to 8).
+- **Driver updates:** Updated Go, Python, and TypeScript drivers and wire conformance vectors for partial/sparse indexes, `ReturnDocument: After`, `ifAbsent` / `tx.InsertDocument`, plus Go `encoding/json` struct helpers (`InsertStruct`, `GetInto`, `FindOneInto`, `Decode`).
+
 ## [1.4.1] - 2026-09-25
 
 - Release infrastructure only. `scripts/bump-version.sh` over-matched

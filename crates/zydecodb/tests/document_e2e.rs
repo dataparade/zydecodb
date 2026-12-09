@@ -1394,3 +1394,82 @@ fn update_one_return_after_and_doc_put_if_absent_over_wire() {
     *shutdown.lock().unwrap() = true;
     handle.join().unwrap();
 }
+
+#[test]
+fn cross_feature_v15_integration() {
+    let (addr, shutdown, handle) = spawn_ephemeral_server();
+    let mut s = connect(addr);
+
+    // 1. $addToSet + $pull combined with ReturnDocument: After on UpdateOne.
+    doc_put(&mut s, "lists", b"l1", r#"{"tags":["a","b"]}"#);
+    let add_res = roundtrip(
+        &mut s,
+        &RequestEnvelope::new(
+            Command::Update,
+            wire::UpdatePayload {
+                collection: "lists".into(),
+                filter: br#"{"_id":"l1"}"#.to_vec(),
+                update: br#"{"$addToSet":{"tags":"c"},"$pull":{"tags":"a"}}"#.to_vec(),
+                multi: false,
+                relaxed: false,
+                upsert: false,
+                return_after: true,
+            }
+            .encode(),
+        ),
+    );
+    assert_eq!(add_res.status, Status::Ok);
+    let add_body: serde_json::Value = serde_json::from_slice(&add_res.payload).unwrap();
+    assert_eq!(add_body["document"]["tags"], serde_json::json!(["b", "c"]));
+
+    // 2. Partial unique index on inner collection + $lookup must NOT silently drop non-matching inner rows.
+    doc_put(&mut s, "tracks", b"t1", r#"{"title":"Song"}"#);
+    let idx_req = RequestEnvelope::new(
+        Command::IndexDef,
+        wire::IndexDefPayload {
+            collection: "jobs".into(),
+            index_name: "uniq_pending_track".into(),
+            fields: vec!["track_id".into()],
+            unique: true,
+            expire_after_seconds: 0,
+            directions: vec![true],
+            partial_filter: br#"{"status":"pending"}"#.to_vec(),
+        }
+        .encode(),
+    );
+    assert_eq!(roundtrip(&mut s, &idx_req).status, Status::Ok);
+    doc_put(&mut s, "jobs", b"j1", r#"{"track_id":"t1","status":"complete","score":80}"#);
+    doc_put(&mut s, "jobs", b"j2", r#"{"track_id":"t1","status":"complete","score":95}"#);
+    doc_put(&mut s, "jobs", b"j3", r#"{"track_id":"t1","status":"pending","score":10}"#);
+
+    let joined = aggregate(
+        &mut s,
+        "tracks",
+        r#"[{"$lookup":{"from":"jobs","localField":"_id","foreignField":"track_id","as":"jobs","sort":{"score":-1},"limit":2}}]"#,
+    );
+    assert_eq!(joined.len(), 1);
+    let jobs = joined[0]["jobs"].as_array().unwrap();
+    // Must see the complete jobs (score 95 and 80), proving the partial index did not hide them.
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[0]["score"], 95);
+    assert_eq!(jobs[1]["score"], 80);
+
+    // 3. $min / $max / $avg combined with $sort + $limit.
+    let stats = aggregate(
+        &mut s,
+        "jobs",
+        r#"[{"$group":{"_id":"$status","avg":{"$avg":"$score"},"min":{"$min":"$score"},"max":{"$max":"$score"}}},{"$sort":{"avg":-1}},{"$limit":1}]"#,
+    );
+    assert_eq!(
+        stats,
+        vec![serde_json::json!({
+            "_id": "complete",
+            "avg": 87.5,
+            "min": 80,
+            "max": 95
+        })]
+    );
+
+    *shutdown.lock().unwrap() = true;
+    handle.join().unwrap();
+}
