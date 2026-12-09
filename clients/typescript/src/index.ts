@@ -1,7 +1,12 @@
 export { Client, generateId } from "./client.ts";
 export type { ClientOptions, FindOptions, UpdateResult } from "./client.ts";
 export { Collection } from "./collection.ts";
-export type { Document, QueryOptions } from "./collection.ts";
+export type {
+  CreateIndexOptions,
+  Document,
+  QueryOptions,
+  UpdateOneOptions,
+} from "./collection.ts";
 export { ChangeStream } from "./watch.ts";
 export type { ChangeEvent } from "./watch.ts";
 export {

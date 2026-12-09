@@ -117,6 +117,7 @@ fn setup() -> (
             body: br#"{"n":1}"#.to_vec(),
             relaxed: false,
             expires_at: 0,
+            if_absent: false,
         }
         .encode(),
     );
@@ -168,6 +169,7 @@ fn doc_put(coll: &str) -> Vec<u8> {
         body: br#"{}"#.to_vec(),
         relaxed: false,
         expires_at: 0,
+        if_absent: false,
     }
     .encode()
 }
@@ -228,6 +230,7 @@ fn payload(cmd: Command) -> Vec<u8> {
             multi: false,
             relaxed: false,
             upsert: false,
+            return_after: false,
         }
         .encode(),
         Command::Delete => DeletePayload {
@@ -268,6 +271,7 @@ fn payload(cmd: Command) -> Vec<u8> {
             unique: false,
             expire_after_seconds: 0,
             directions: vec![true],
+            partial_filter: Vec::new(),
         }
         .encode(),
         Command::SchemaDef => vec![],

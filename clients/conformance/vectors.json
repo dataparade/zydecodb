@@ -116,6 +116,20 @@
       "payload_hex": "0000000575736572730000000275320000000a7b22616765223a34307d000000018bcfe56800"
     },
     {
+      "command": 33,
+      "envelope_hex": "01210000001e0000000575736572730000000275330000000a7b22616765223a35307d02",
+      "input": {
+        "body_json": "{\"age\":50}",
+        "collection": "users",
+        "doc_id": "u3",
+        "if_absent": true,
+        "relaxed": false
+      },
+      "kind": "DocPut",
+      "name": "doc_put_if_absent",
+      "payload_hex": "0000000575736572730000000275330000000a7b22616765223a35307d02"
+    },
+    {
       "command": 34,
       "envelope_hex": "01220000000f000000057573657273000000027531",
       "input": {
@@ -192,6 +206,22 @@
       "kind": "IndexDef",
       "name": "index_def_directional",
       "payload_hex": "000000066576656e74730000000b62795f6f776e65725f74730000000002000000076f776e65724964000000097570646174656441740000000000000000020100"
+    },
+    {
+      "command": 48,
+      "envelope_hex": "01300000004e00000008616e616c797365730000000c756e69715f70656e64696e67010000000100000008747261636b5f6964000000000000000003000000147b22737461747573223a2270656e64696e67227d",
+      "input": {
+        "collection": "analyses",
+        "fields": [
+          "track_id"
+        ],
+        "index_name": "uniq_pending",
+        "partial_filter_json": "{\"status\":\"pending\"}",
+        "unique": true
+      },
+      "kind": "IndexDef",
+      "name": "index_def_partial",
+      "payload_hex": "00000008616e616c797365730000000c756e69715f70656e64696e67010000000100000008747261636b5f6964000000000000000003000000147b22737461747573223a2270656e64696e67227d"
     },
     {
       "command": 32,
@@ -366,6 +396,22 @@
       "kind": "Update",
       "name": "update_upsert",
       "payload_hex": "000000057573657273000000117b22656d61696c223a226140622e63227d000000207b2224736574223a7b22656d61696c223a226140622e63222c226e223a317d7d0002"
+    },
+    {
+      "command": 36,
+      "envelope_hex": "01240000004b000000057573657273000000217b225f6964223a227531222c2263726564697473223a7b2224677465223a317d7d000000177b2224696e63223a7b2263726564697473223a2d317d7d0004",
+      "input": {
+        "collection": "users",
+        "filter_json": "{\"_id\":\"u1\",\"credits\":{\"$gte\":1}}",
+        "multi": false,
+        "relaxed": false,
+        "return_after": true,
+        "update_json": "{\"$inc\":{\"credits\":-1}}",
+        "upsert": false
+      },
+      "kind": "Update",
+      "name": "update_return_after",
+      "payload_hex": "000000057573657273000000217b225f6964223a227531222c2263726564697473223a7b2224677465223a317d7d000000177b2224696e63223a7b2263726564697473223a2d317d7d0004"
     },
     {
       "command": 37,

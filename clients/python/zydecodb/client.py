@@ -179,6 +179,7 @@ class Client:
         if_not_exists: bool = True,
         expire_after_seconds: int = 0,
         directions: Optional[List[bool]] = None,
+        partial_filter: Optional[Any] = None,
     ) -> bool:
         payload = proto.encode_index_def(
             collection,
@@ -187,6 +188,7 @@ class Client:
             unique=unique,
             expire_after_seconds=expire_after_seconds,
             directions=directions,
+            partial_filter=partial_filter,
         )
         conn = self._pool.acquire()
         try:
@@ -209,14 +211,20 @@ class Client:
         *,
         relaxed: bool = False,
         expires_at: int = 0,
+        if_absent: bool = False,
     ) -> int:
         body = self._execute(
             proto.CMD_DOC_PUT,
             proto.encode_doc_put(
-                collection, doc_id, document, relaxed=relaxed, expires_at=expires_at
+                collection,
+                doc_id,
+                document,
+                relaxed=relaxed,
+                expires_at=expires_at,
+                if_absent=if_absent,
             ),
             "DocPut",
-            retryable=True,
+            retryable=not if_absent,
         )
         return _u64(body, "DocPut")
 
@@ -393,6 +401,7 @@ class Client:
         multi: bool,
         relaxed: bool = False,
         upsert: bool = False,
+        return_after: bool = False,
     ) -> dict:
         body = self._execute(
             proto.CMD_UPDATE,
@@ -403,6 +412,7 @@ class Client:
                 multi=multi,
                 relaxed=relaxed,
                 upsert=upsert,
+                return_after=return_after,
             ),
             "Update",
             retryable=False,

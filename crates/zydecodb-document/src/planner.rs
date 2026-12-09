@@ -15,7 +15,7 @@
 //!    first-defined index.
 //! 3. No usable index -> [`AccessPath::CollectionScan`].
 
-use crate::catalog::CollectionMeta;
+use crate::catalog::{CollectionMeta, IndexMeta, PartialCond};
 use crate::encoding;
 use crate::error::{DocError, DocResult};
 use crate::filter::{Atom, Filter};
@@ -55,6 +55,8 @@ struct Constraint {
     eq: Option<Value>,
     lo: Option<Value>,
     hi: Option<Value>,
+    /// True when the filter provably excludes `null` / missing for this field.
+    not_null: bool,
 }
 
 impl Constraint {
@@ -77,14 +79,56 @@ fn collect_constraints(filter: &Filter) -> HashMap<String, Constraint> {
         let c = map.entry(fp.path.clone()).or_default();
         for atom in &fp.atoms {
             match atom {
-                Atom::Eq(v) if is_scalar(v) => c.eq = Some(v.clone()),
-                Atom::Gt(v) | Atom::Gte(v) if is_scalar(v) => c.lo = Some(v.clone()),
+                Atom::Eq(v) if is_scalar(v) => {
+                    if !v.is_null() {
+                        c.not_null = true;
+                    }
+                    c.eq = Some(v.clone());
+                }
+                Atom::Ne(Value::Null) => {
+                    c.not_null = true;
+                }
+                Atom::Gt(v) if is_scalar(v) => {
+                    // null is the minimum value in cross-type order, so > anything excludes null.
+                    c.not_null = true;
+                    c.lo = Some(v.clone());
+                }
+                Atom::Gte(v) if is_scalar(v) => {
+                    if !v.is_null() {
+                        c.not_null = true;
+                    }
+                    c.lo = Some(v.clone());
+                }
                 Atom::Lt(v) | Atom::Lte(v) if is_scalar(v) => c.hi = Some(v.clone()),
                 _ => {}
             }
         }
     }
     map
+}
+
+/// Soundness gate for partial/sparse indexes: an index with a `partial_filter`
+/// may only be used by the planner if the query's top-level conjunction
+/// provably implies every condition in `partial_filter`.
+fn partial_filter_implied(idx: &IndexMeta, constraints: &HashMap<String, Constraint>) -> bool {
+    let Some(conds) = &idx.partial_filter else {
+        return true;
+    };
+    conds.iter().all(|cond| match cond {
+        PartialCond::Eq { field, value } => {
+            let Some(eq) = constraints.get(field).and_then(|c| c.eq.as_ref()) else {
+                return false;
+            };
+            let mut a = Vec::new();
+            let mut b = Vec::new();
+            encoding::encode_value(eq, &mut a);
+            encoding::encode_value(value, &mut b);
+            a == b
+        }
+        PartialCond::NotNull { field } => {
+            constraints.get(field).is_some_and(|c| c.not_null)
+        }
+    })
 }
 
 /// Plan an access path for `filter` over `coll`'s indexes.
@@ -101,6 +145,9 @@ pub fn plan(filter: &Filter, prefix: &[u8], coll: &CollectionMeta) -> AccessPath
     // 2. Best index by longest equality prefix, then by having a range.
     let mut best: Option<(usize, bool, &crate::catalog::IndexMeta)> = None;
     for idx in &coll.indexes {
+        if !partial_filter_implied(idx, &constraints) {
+            continue;
+        }
         let mut eq_len = 0usize;
         while eq_len < idx.fields.len() {
             match constraints.get(&idx.fields[eq_len]) {
@@ -149,7 +196,7 @@ fn equality_index<'a>(
 ) -> Option<&'a crate::catalog::IndexMeta> {
     coll.indexes
         .iter()
-        .find(|i| i.fields.first().map(String::as_str) == Some(field))
+        .find(|i| i.partial_filter.is_none() && i.fields.first().map(String::as_str) == Some(field))
 }
 
 /// Bind an equality probe `field == value` to an [`AccessPath`].
@@ -192,6 +239,7 @@ pub fn plan_equality(
             eq: Some(value.clone()),
             lo: None,
             hi: None,
+            not_null: !value.is_null(),
         },
     );
     Ok(build_index_scan(prefix, coll.id, idx, 1, &constraints))
@@ -290,6 +338,7 @@ mod tests {
             directions: vec![true; fields.len()],
             unique: false,
             expire_after_seconds: None,
+            partial_filter: None,
             entry_count: 0,
         }
     }
@@ -384,5 +433,56 @@ mod tests {
         let compound = coll_with(vec![idx(0, "by_city_age", &["city", "age"])]);
         assert!(has_equality_index(&compound, "city"));
         assert!(!has_equality_index(&compound, "age"));
+    }
+
+    #[test]
+    fn partial_index_requires_implied_predicate_and_skipped_by_lookup() {
+        let mut partial_eq = idx(0, "uniq_pending", &["track_id"]);
+        partial_eq.partial_filter =
+            Some(crate::catalog::parse_partial_filter(br#"{"status":"pending"}"#).unwrap());
+
+        let mut sparse = idx(1, "by_stripe", &["stripe_id"]);
+        sparse.partial_filter =
+            Some(crate::catalog::parse_partial_filter(br#"{"stripe_id":{"$ne":null}}"#).unwrap());
+
+        let coll = coll_with(vec![partial_eq, sparse]);
+
+        // Partial eq index: skipped when query does not constrain status == "pending".
+        assert_eq!(
+            plan_for(json!({"track_id": "t1"}), &coll),
+            AccessPath::CollectionScan
+        );
+        assert_eq!(
+            plan_for(json!({"track_id": "t1", "status": "complete"}), &coll),
+            AccessPath::CollectionScan
+        );
+        // Used when query implies status == "pending".
+        assert!(matches!(
+            plan_for(json!({"track_id": "t1", "status": "pending"}), &coll),
+            AccessPath::IndexScan { .. }
+        ));
+
+        // Sparse index: skipped when querying for null or $exists:true or <= bound.
+        assert_eq!(
+            plan_for(json!({"stripe_id": null}), &coll),
+            AccessPath::CollectionScan
+        );
+        assert_eq!(
+            plan_for(json!({"stripe_id": {"$lte": "cus_z"}}), &coll),
+            AccessPath::CollectionScan
+        );
+        // Used when querying for non-null equality or > / >= non-null.
+        assert!(matches!(
+            plan_for(json!({"stripe_id": "cus_123"}), &coll),
+            AccessPath::IndexScan { .. }
+        ));
+        assert!(matches!(
+            plan_for(json!({"stripe_id": {"$gte": "cus_1"}}), &coll),
+            AccessPath::IndexScan { .. }
+        ));
+
+        // $lookup equality_index skips partial/sparse indexes.
+        assert!(!has_equality_index(&coll, "track_id"));
+        assert!(!has_equality_index(&coll, "stripe_id"));
     }
 }

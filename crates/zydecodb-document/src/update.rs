@@ -734,6 +734,24 @@ pub fn apply_to_ids(
     update: &UpdateDoc,
     filter: Option<&crate::filter::Filter>,
 ) -> DocResult<u64> {
+    let (modified, _) =
+        apply_to_ids_returning(engine, catalog, prefix, collection, ids, update, filter, false)?;
+    Ok(modified)
+}
+
+/// Like [`apply_to_ids`], optionally returning the post-mutation JSON document
+/// (with `_id` present) for single-document `UpdateOne` (`return_after: true`).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_to_ids_returning(
+    engine: &mut Engine,
+    catalog: &mut Catalog,
+    prefix: &[u8],
+    collection: &str,
+    ids: &[Vec<u8>],
+    update: &UpdateDoc,
+    filter: Option<&crate::filter::Filter>,
+    return_after: bool,
+) -> DocResult<(u64, Option<Value>)> {
     let unique: Vec<crate::catalog::IndexMeta> = catalog
         .collection(prefix, collection)
         .ok_or_else(|| DocError::CollectionNotFound(collection.to_string()))?
@@ -748,6 +766,7 @@ pub fn apply_to_ids(
     let mut claimed: HashSet<(u32, Vec<u8>)> = HashSet::new();
     let mut per_doc: Vec<store::WriteOps> = Vec::with_capacity(ids.len());
     let mut modified: u64 = 0;
+    let mut after_doc: Option<Value> = None;
     for id in ids {
         if let Some((bytes, old)) =
             updated_body(engine, catalog, prefix, collection, id, update, filter)?
@@ -755,6 +774,9 @@ pub fn apply_to_ids(
             if !unique.is_empty() {
                 let view = crate::binary::ValueView::new(&bytes);
                 for idx in &unique {
+                    if !idx.matches_partial_view(&view) {
+                        continue;
+                    }
                     let enc = crate::encoding::encode_fields_from_view_with_directions(
                         &view,
                         &idx.fields,
@@ -780,12 +802,21 @@ pub fn apply_to_ids(
                 0,
                 Some(&old),
             )?;
+            if return_after {
+                let mut val = crate::binary::ValueView::new(&bytes).to_value()?;
+                if let Value::Object(map) = &mut val {
+                    map.entry("_id".to_string()).or_insert_with(|| {
+                        Value::String(String::from_utf8_lossy(id).into_owned())
+                    });
+                }
+                after_doc = Some(val);
+            }
             modified += 1;
             per_doc.push(w);
         }
     }
     store::commit_batches(engine, catalog, per_doc)?;
-    Ok(modified)
+    Ok((modified, after_doc))
 }
 
 /// Build the document that an upsert would insert: equality fields from `filter`

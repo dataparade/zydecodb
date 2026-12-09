@@ -111,6 +111,7 @@ fn wal_fsync_failure_fails_closed() {
         body: br#"{"n":1}"#.to_vec(),
         relaxed: true,
         expires_at: 0,
+        if_absent: false,
     };
     write_request(&mut s, &RequestEnvelope::new(Command::DocPut, doc.encode()));
     assert_eq!(read_response(&mut s).status, Status::IoError);

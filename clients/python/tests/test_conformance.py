@@ -47,14 +47,17 @@ def _encode_request(kind: str, inp: dict) -> bytes:
             inp["collection"], inp["doc_id"], _json_field(inp["body_json"]),
             relaxed=inp["relaxed"],
             expires_at=inp.get("expires_at", 0),
+            if_absent=inp.get("if_absent", False),
         )
     if kind == "DocDel":
         return proto.encode_doc_del(inp["collection"], inp["doc_id"])
     if kind == "IndexDef":
+        pf_json = inp.get("partial_filter_json", "")
         return proto.encode_index_def(
             inp["collection"], inp["index_name"], inp["fields"], unique=inp["unique"],
             expire_after_seconds=inp.get("expire_after_seconds", 0),
             directions=inp.get("directions"),
+            partial_filter=pf_json.encode("utf-8") if pf_json else None,
         )
     if kind == "QueryById":
         return proto.encode_query_by_id(inp["collection"], inp["doc_id"])
@@ -100,6 +103,7 @@ def _encode_request(kind: str, inp: dict) -> bytes:
             inp["collection"], _json_field(inp["filter_json"]),
             _json_field(inp["update_json"]), multi=inp["multi"], relaxed=inp["relaxed"],
             upsert=inp.get("upsert", False),
+            return_after=inp.get("return_after", False),
         )
     if kind == "Delete":
         return proto.encode_delete(

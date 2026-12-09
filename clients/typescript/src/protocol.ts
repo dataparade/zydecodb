@@ -51,6 +51,8 @@ export const Proj = {
 // Bits of the optional trailing flags byte on write payloads.
 const FLAG_RELAXED = 0x01;
 const FLAG_UPSERT = 0x02;
+const FLAG_IF_ABSENT = 0x02;
+const FLAG_RETURN_AFTER = 0x04;
 
 const WATCH_FRAME_ACK = 0x01;
 const WATCH_FRAME_EVENT = 0x02;
@@ -142,10 +144,18 @@ function u32(value: number): Buffer {
   return b;
 }
 
-function flag(relaxed: boolean, upsert = false): Buffer {
+function flag(relaxed: boolean, upsert = false, returnAfter = false): Buffer {
   let flags = 0;
   if (relaxed) flags |= FLAG_RELAXED;
   if (upsert) flags |= FLAG_UPSERT;
+  if (returnAfter) flags |= FLAG_RETURN_AFTER;
+  return Buffer.from([flags]);
+}
+
+function docPutFlag(relaxed: boolean, ifAbsent = false): Buffer {
+  let flags = 0;
+  if (relaxed) flags |= FLAG_RELAXED;
+  if (ifAbsent) flags |= FLAG_IF_ABSENT;
   return Buffer.from([flags]);
 }
 
@@ -168,8 +178,9 @@ export function encodeDocPut(
   body: Buffer,
   relaxed: boolean,
   expiresAt: number | bigint = 0,
+  ifAbsent = false,
 ): Buffer {
-  const parts = [lp(utf8(collection)), lp(docId), lp(body), flag(relaxed)];
+  const parts = [lp(utf8(collection)), lp(docId), lp(body), docPutFlag(relaxed, ifAbsent)];
   const exp = BigInt(expiresAt);
   if (exp !== 0n) {
     const e = Buffer.allocUnsafe(8);
@@ -220,9 +231,12 @@ export function encodeDocDel(collection: string, docId: Buffer): Buffer {
 
 /** Trailer tag for per-field IndexDef directions (1=ASC, 0=DESC). */
 export const INDEX_DIR_TAG = 0x02;
+/** Trailer tag for a length-prefixed JSON partial filter expression on IndexDef. */
+export const INDEX_PARTIAL_TAG = 0x03;
 
 /** IndexDef payload: [collection][index][unique u8][field_count u32]{[field]}
- * [optional expire_after_seconds u64][optional 0x02 + N direction bytes]. */
+ * [optional expire_after_seconds u64][optional 0x02 + N direction bytes]
+ * [optional 0x03 + lp(partial_filter_json)]. */
 export function encodeIndexDef(
   collection: string,
   index: string,
@@ -230,14 +244,16 @@ export function encodeIndexDef(
   unique: boolean,
   expireAfterSeconds: number | bigint = 0,
   directions?: boolean[],
+  partialFilter?: Buffer,
 ): Buffer {
   const parts = [lp(utf8(collection)), lp(utf8(index)), boolByte(unique), u32(fields.length)];
   for (const f of fields) parts.push(lp(utf8(f)));
   const dirs = directions ?? [];
   const anyDesc =
     dirs.length === fields.length && fields.length > 0 && dirs.some((d) => !d);
+  const hasPartial = partialFilter !== undefined && partialFilter.length > 0;
   const exp = BigInt(expireAfterSeconds);
-  if (exp !== 0n || anyDesc) {
+  if (exp !== 0n || anyDesc || hasPartial) {
     const e = Buffer.allocUnsafe(8);
     e.writeBigUInt64BE(exp, 0);
     parts.push(e);
@@ -245,6 +261,10 @@ export function encodeIndexDef(
   if (anyDesc) {
     parts.push(Buffer.from([INDEX_DIR_TAG]));
     parts.push(Buffer.from(dirs.map((d) => (d ? 1 : 0))));
+  }
+  if (hasPartial) {
+    parts.push(Buffer.from([INDEX_PARTIAL_TAG]));
+    parts.push(lp(partialFilter));
   }
   return Buffer.concat(parts);
 }
@@ -328,13 +348,14 @@ export function encodeUpdate(
   multi: boolean,
   relaxed: boolean,
   upsert = false,
+  returnAfter = false,
 ): Buffer {
   return Buffer.concat([
     lp(utf8(collection)),
     lp(filter),
     lp(update),
     boolByte(multi),
-    flag(relaxed, upsert),
+    flag(relaxed, upsert, returnAfter),
   ]);
 }
 

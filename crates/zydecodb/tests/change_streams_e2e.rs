@@ -28,6 +28,7 @@ fn doc_put(s: &mut TcpStream, collection: &str, doc_id: &[u8], body: &str) {
         body: body.as_bytes().to_vec(),
         relaxed: false,
         expires_at: 0,
+        if_absent: false,
     };
     let resp = roundtrip(s, &RequestEnvelope::new(Command::DocPut, p.encode()));
     assert_eq!(resp.status, Status::Ok, "DocPut failed: {:?}", resp);

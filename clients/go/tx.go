@@ -186,6 +186,17 @@ func (tx *Tx) PutDocument(ctx context.Context, collection, docID string, doc any
 	return err
 }
 
+// InsertDocument stages an insert-only (put-if-absent) document write. Fails
+// with Conflict if the document already exists in staged state or at commit time.
+func (tx *Tx) InsertDocument(ctx context.Context, collection, docID string, doc any) error {
+	body, err := json.Marshal(doc)
+	if err != nil {
+		return err
+	}
+	_, err = tx.request(ctx, proto.CmdDocPut, proto.EncodeDocPutOptions(collection, []byte(docID), body, false, true, 0), "DocPut")
+	return err
+}
+
 // PutDocumentIfMatch stages a conditional document replace.
 func (tx *Tx) PutDocumentIfMatch(ctx context.Context, collection, docID string, doc any, ifMatch uint64) error {
 	body, err := json.Marshal(doc)

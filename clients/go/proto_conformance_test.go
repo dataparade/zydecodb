@@ -121,9 +121,10 @@ func encodeRequest(t *testing.T, v reqVector) []byte {
 			BodyJSON   string `json:"body_json"`
 			Relaxed    bool   `json:"relaxed"`
 			ExpiresAt  uint64 `json:"expires_at"`
+			IfAbsent   bool   `json:"if_absent"`
 		}
 		mustInput(t, v.Input, &in)
-		return proto.EncodeDocPut(in.Collection, []byte(in.DocID), optBytes(in.BodyJSON), in.Relaxed, in.ExpiresAt)
+		return proto.EncodeDocPutOptions(in.Collection, []byte(in.DocID), optBytes(in.BodyJSON), in.Relaxed, in.IfAbsent, in.ExpiresAt)
 	case "DocDel":
 		var in struct {
 			Collection string `json:"collection"`
@@ -133,15 +134,16 @@ func encodeRequest(t *testing.T, v reqVector) []byte {
 		return proto.EncodeDocDel(in.Collection, []byte(in.DocID))
 	case "IndexDef":
 		var in struct {
-			Collection         string   `json:"collection"`
-			IndexName          string   `json:"index_name"`
-			Fields             []string `json:"fields"`
-			Unique             bool     `json:"unique"`
-			ExpireAfterSeconds uint64   `json:"expire_after_seconds"`
-			Directions         []bool   `json:"directions"`
+			Collection        string   `json:"collection"`
+			IndexName         string   `json:"index_name"`
+			Fields            []string `json:"fields"`
+			Unique            bool     `json:"unique"`
+			ExpireAfterSeconds uint64  `json:"expire_after_seconds"`
+			Directions        []bool   `json:"directions"`
+			PartialFilterJSON string   `json:"partial_filter_json"`
 		}
 		mustInput(t, v.Input, &in)
-		return proto.EncodeIndexDefDirected(in.Collection, in.IndexName, in.Fields, in.Directions, in.Unique, in.ExpireAfterSeconds)
+		return proto.EncodeIndexDefFull(in.Collection, in.IndexName, in.Fields, in.Directions, in.Unique, in.ExpireAfterSeconds, optBytes(in.PartialFilterJSON))
 	case "QueryById":
 		var in struct {
 			Collection string `json:"collection"`
@@ -225,15 +227,16 @@ func encodeRequest(t *testing.T, v reqVector) []byte {
 		return nil
 	case "Update":
 		var in struct {
-			Collection string `json:"collection"`
-			FilterJSON string `json:"filter_json"`
-			UpdateJSON string `json:"update_json"`
-			Multi      bool   `json:"multi"`
-			Relaxed    bool   `json:"relaxed"`
-			Upsert     bool   `json:"upsert"`
+			Collection  string `json:"collection"`
+			FilterJSON  string `json:"filter_json"`
+			UpdateJSON  string `json:"update_json"`
+			Multi       bool   `json:"multi"`
+			Relaxed     bool   `json:"relaxed"`
+			Upsert      bool   `json:"upsert"`
+			ReturnAfter bool   `json:"return_after"`
 		}
 		mustInput(t, v.Input, &in)
-		return proto.EncodeUpdate(in.Collection, optBytes(in.FilterJSON), optBytes(in.UpdateJSON), in.Multi, in.Relaxed, in.Upsert)
+		return proto.EncodeUpdateOptions(in.Collection, optBytes(in.FilterJSON), optBytes(in.UpdateJSON), in.Multi, in.Relaxed, in.Upsert, in.ReturnAfter)
 	case "Delete":
 		var in struct {
 			Collection string `json:"collection"`

@@ -53,6 +53,8 @@ PROJ_EXCLUDE = 0x02
 # Bit 0 of the optional trailing flags byte on write payloads.
 FLAG_RELAXED = 0x01
 FLAG_UPSERT = 0x02
+FLAG_IF_ABSENT = 0x02
+FLAG_RETURN_AFTER = 0x04
 
 # --- watch stream frame kinds (first byte of Ok payloads) ---
 WATCH_FRAME_ACK = 0x01
@@ -135,6 +137,7 @@ def encode_key(
 
 
 INDEX_DIR_TAG = 0x02
+INDEX_PARTIAL_TAG = 0x03
 
 
 def encode_index_def(
@@ -145,6 +148,7 @@ def encode_index_def(
     unique: bool,
     expire_after_seconds: int = 0,
     directions: Optional[List[bool]] = None,
+    partial_filter: Optional[Any] = None,
 ) -> bytes:
     out = _lp(collection.encode()) + _lp(index.encode())
     out += bytes([1 if unique else 0])
@@ -153,11 +157,19 @@ def encode_index_def(
         out += _lp(field.encode())
     dirs = list(directions) if directions is not None else []
     any_desc = len(dirs) == len(fields) and any(not d for d in dirs)
-    if expire_after_seconds or any_desc:
+    partial_bytes = (
+        partial_filter
+        if isinstance(partial_filter, (bytes, bytearray))
+        else (_json_bytes(partial_filter) if partial_filter is not None else b"")
+    )
+    if expire_after_seconds or any_desc or partial_bytes:
         out += struct.pack(">Q", int(expire_after_seconds))
     if any_desc:
         out += bytes([INDEX_DIR_TAG])
         out += bytes([1 if d else 0 for d in dirs])
+    if partial_bytes:
+        out += bytes([INDEX_PARTIAL_TAG])
+        out += _lp(bytes(partial_bytes))
     return out
 
 
@@ -168,13 +180,15 @@ def encode_doc_put(
     *,
     relaxed: bool,
     expires_at: int = 0,
+    if_absent: bool = False,
 ) -> bytes:
     """DocPut payload: [collection][doc_id][body][flags][optional expires_at u64 BE].
 
     ``expires_at`` is absolute unix millis; ``0`` omits the trailer (never expires).
     """
     out = _lp(collection.encode()) + _lp(doc_id.encode()) + _lp(_json_bytes(document))
-    out += bytes([FLAG_RELAXED if relaxed else 0])
+    flags = (FLAG_RELAXED if relaxed else 0) | (FLAG_IF_ABSENT if if_absent else 0)
+    out += bytes([flags])
     if expires_at:
         out += struct.pack(">Q", int(expires_at))
     return out
@@ -288,12 +302,15 @@ def encode_update(
     multi: bool,
     relaxed: bool,
     upsert: bool = False,
+    return_after: bool = False,
 ) -> bytes:
     flags = 0
     if relaxed:
         flags |= FLAG_RELAXED
     if upsert:
         flags |= FLAG_UPSERT
+    if return_after:
+        flags |= FLAG_RETURN_AFTER
     out = (
         _lp(collection.encode())
         + _lp(_filter_bytes(filt))

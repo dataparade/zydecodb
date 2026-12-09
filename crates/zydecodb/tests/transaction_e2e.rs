@@ -46,6 +46,7 @@ fn doc_put(s: &mut TcpStream, collection: &str, doc_id: &[u8], body: &str) {
         body: body.as_bytes().to_vec(),
         relaxed: false,
         expires_at: 0,
+        if_absent: false,
     };
     let resp = roundtrip(s, &RequestEnvelope::new(Command::DocPut, p.encode()));
     assert_eq!(resp.status, Status::Ok, "DocPut failed: {:?}", resp.payload);
@@ -59,6 +60,7 @@ fn define_unique_index(s: &mut TcpStream, collection: &str, name: &str, fields: 
         unique: true,
         expire_after_seconds: 0,
         directions: vec![true; fields.len()],
+        partial_filter: Vec::new(),
     };
     let resp = roundtrip(s, &RequestEnvelope::new(Command::IndexDef, p.encode()));
     assert_eq!(resp.status, Status::Ok, "IndexDef failed");
@@ -106,6 +108,7 @@ fn mixed_doc_kv_commit_and_read_your_writes() {
                 body: br#"{"n":1}"#.to_vec(),
                 relaxed: false,
                 expires_at: 0,
+                if_absent: false,
             }
             .encode(),
         ),
@@ -323,6 +326,7 @@ fn unique_index_transfer_inside_transaction() {
                 body: br#"{"email":"z@ex.com"}"#.to_vec(),
                 relaxed: false,
                 expires_at: 0,
+                if_absent: false,
             }
             .encode(),
         ),
@@ -337,6 +341,7 @@ fn unique_index_transfer_inside_transaction() {
                 body: br#"{"email":"x@ex.com"}"#.to_vec(),
                 relaxed: false,
                 expires_at: 0,
+                if_absent: false,
             }
             .encode(),
         ),
@@ -370,6 +375,7 @@ fn unique_collision_inside_transaction_rejected() {
                 body: br#"{"email":"same@ex.com"}"#.to_vec(),
                 relaxed: false,
                 expires_at: 0,
+                if_absent: false,
             }
             .encode(),
         ),
@@ -384,6 +390,7 @@ fn unique_collision_inside_transaction_rejected() {
                 body: br#"{"email":"same@ex.com"}"#.to_vec(),
                 relaxed: false,
                 expires_at: 0,
+                if_absent: false,
             }
             .encode(),
         ),
@@ -444,6 +451,61 @@ fn empty_commit_succeeds() {
     );
     let commit = roundtrip(&mut s, &RequestEnvelope::new(Command::Commit, vec![]));
     assert_eq!(commit.status, Status::Ok, "{:?}", commit.payload);
+    *shutdown.lock().unwrap() = true;
+    handle.join().unwrap();
+}
+
+#[test]
+fn tx_doc_insert_if_absent_and_concurrent_race() {
+    let (addr, shutdown, handle) = spawn_ephemeral_server();
+    let mut s1 = connect(addr);
+    let mut s2 = connect(addr);
+
+    doc_put(&mut s1, "events", b"seed", r#"{"ok":true}"#);
+
+    // Two concurrent transactions both try to insert the same idempotency key.
+    assert_eq!(
+        roundtrip(&mut s1, &RequestEnvelope::new(Command::Begin, vec![])).status,
+        Status::Ok
+    );
+    assert_eq!(
+        roundtrip(&mut s2, &RequestEnvelope::new(Command::Begin, vec![])).status,
+        Status::Ok
+    );
+
+    let stage_req = RequestEnvelope::new(
+        Command::DocPut,
+        wire::DocPutPayload {
+            collection: "events".into(),
+            doc_id: b"evt_1".to_vec(),
+            body: br#"{"source":"stripe"}"#.to_vec(),
+            relaxed: false,
+            expires_at: 0,
+            if_absent: true,
+        }
+        .encode(),
+    );
+    assert_eq!(roundtrip(&mut s1, &stage_req).status, Status::Ok);
+    assert_eq!(roundtrip(&mut s2, &stage_req).status, Status::Ok);
+
+    // First commit wins; second commit conflicts.
+    assert_eq!(
+        roundtrip(&mut s1, &RequestEnvelope::new(Command::Commit, vec![])).status,
+        Status::Ok
+    );
+    assert_eq!(
+        roundtrip(&mut s2, &RequestEnvelope::new(Command::Commit, vec![])).status,
+        Status::Conflict
+    );
+
+    // Subsequent tx immediately fails at stage time on already-existing doc.
+    assert_eq!(
+        roundtrip(&mut s1, &RequestEnvelope::new(Command::Begin, vec![])).status,
+        Status::Ok
+    );
+    assert_eq!(roundtrip(&mut s1, &stage_req).status, Status::Conflict);
+    let _ = roundtrip(&mut s1, &RequestEnvelope::new(Command::Rollback, vec![]));
+
     *shutdown.lock().unwrap() = true;
     handle.join().unwrap();
 }

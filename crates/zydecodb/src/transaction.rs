@@ -11,7 +11,7 @@ use crate::shared::{SharedCatalog, SharedEngine};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
-use zydecodb_document::catalog::Catalog;
+use zydecodb_document::catalog::{Catalog, CounterDelta};
 use zydecodb_document::error::{DocError, DocResult};
 use zydecodb_document::update::UpdateDoc;
 use zydecodb_document::{query, store, wire};
@@ -51,6 +51,9 @@ struct StagedDocument {
     base_revision: Option<u64>,
     /// Explicit ifMatch from the first conditional write that touched this doc.
     expected_if_match: Option<u64>,
+    /// True when an insert-only (`if_absent`) write requires the document not
+    /// to exist at commit time.
+    expected_absent: bool,
     state: StagedDocState,
 }
 
@@ -526,18 +529,25 @@ fn tx_doc_put(
     payload: &[u8],
     if_match: Option<u64>,
 ) -> ResponseEnvelope {
-    let (collection, doc_id, body, expires_at, relaxed) = if if_match.is_some() {
+    let (collection, doc_id, body, expires_at, relaxed, if_absent) = if if_match.is_some() {
         let p = match wire::DocPutIfMatchPayload::decode(payload) {
             Ok(p) => p,
             Err(e) => return err_response(&e),
         };
-        (p.collection, p.doc_id, p.body, p.expires_at, p.relaxed)
+        (p.collection, p.doc_id, p.body, p.expires_at, p.relaxed, false)
     } else {
         let p = match wire::DocPutPayload::decode(payload) {
             Ok(p) => p,
             Err(e) => return err_response(&e),
         };
-        (p.collection, p.doc_id, p.body, p.expires_at, p.relaxed)
+        (
+            p.collection,
+            p.doc_id,
+            p.body,
+            p.expires_at,
+            p.relaxed,
+            p.if_absent,
+        )
     };
     if relaxed {
         return aborted("relaxed durability not allowed inside a transaction");
@@ -567,6 +577,16 @@ fn tx_doc_put(
     if let Err(e) = ensure_doc_base(tx, catalog, &dk, if_match) {
         return err_response(&e);
     }
+    if if_absent {
+        let entry = tx.documents.get(&dk).expect("base ensured");
+        if matches!(entry.state, StagedDocState::Upsert { .. }) {
+            return err_response(&DocError::DuplicateKey(format!(
+                "document '{}' already exists in '{}'",
+                String::from_utf8_lossy(&doc_id),
+                collection
+            )));
+        }
+    }
     if let Err(e) = tx.bump_logical(zdoc.len()) {
         return e;
     }
@@ -575,6 +595,9 @@ fn tx_doc_put(
         if entry.expected_if_match.is_none() {
             entry.expected_if_match = Some(expected);
         }
+    }
+    if if_absent && entry.base_revision.is_none() {
+        entry.expected_absent = true;
     }
     entry.state = StagedDocState::Upsert {
         zdoc,
@@ -754,6 +777,7 @@ fn ensure_doc_base(
         StagedDocument {
             base_revision,
             expected_if_match: if_match,
+            expected_absent: false,
             state,
         },
     );
@@ -790,6 +814,13 @@ fn commit_under_lock(
             &dk.collection,
             &dk.doc_id,
         )?;
+        if staged.expected_absent && current.is_some() {
+            return Err(DocError::DuplicateKey(format!(
+                "document '{}' already exists in '{}'",
+                String::from_utf8_lossy(&dk.doc_id),
+                dk.collection
+            )));
+        }
         if current != staged.base_revision {
             return Err(DocError::StaleRevision);
         }
@@ -819,8 +850,9 @@ fn commit_under_lock(
 
     // 4. Build physical batch ops.
     let mut key_map: BTreeMap<Vec<u8>, BatchOp> = BTreeMap::new();
-    // Counter deltas per collection id, committed in the same batch as the ops.
-    let mut deltas: BTreeMap<u32, i64> = BTreeMap::new();
+    // Counter deltas per collection id and per index id, committed in the same batch as the ops.
+    let mut doc_deltas: BTreeMap<u32, i64> = BTreeMap::new();
+    let mut index_deltas: BTreeMap<u32, i64> = BTreeMap::new();
 
     for (dk, staged) in &tx.documents {
         match &staged.state {
@@ -840,7 +872,12 @@ fn commit_under_lock(
                     None,
                 )?;
                 if !w.ops.is_empty() {
-                    *deltas.entry(w.collection_id).or_insert(0) += w.doc_delta;
+                    if w.doc_delta != 0 {
+                        *doc_deltas.entry(w.collection_id).or_insert(0) += w.doc_delta;
+                    }
+                    for (idx_id, delta) in w.index_deltas {
+                        *index_deltas.entry(idx_id).or_insert(0) += delta;
+                    }
                 }
                 for op in w.ops {
                     insert_op(&mut key_map, op)?;
@@ -875,7 +912,12 @@ fn commit_under_lock(
                     *expires_at,
                     old_doc.as_ref(),
                 )?;
-                *deltas.entry(w.collection_id).or_insert(0) += w.doc_delta;
+                if w.doc_delta != 0 {
+                    *doc_deltas.entry(w.collection_id).or_insert(0) += w.doc_delta;
+                }
+                for (idx_id, delta) in w.index_deltas {
+                    *index_deltas.entry(idx_id).or_insert(0) += delta;
+                }
                 for op in w.ops {
                     insert_op(&mut key_map, op)?;
                 }
@@ -899,14 +941,26 @@ fn commit_under_lock(
         // Empty commit: still succeeds with current seq (no WAL write).
         return Ok(engine.snapshot_owned().seq_upper());
     }
-    // One slot is reserved per collection whose document count moves (its
-    // counter record commits in the same WAL record).
-    let deltas: Vec<(u32, i64)> = deltas.into_iter().filter(|(_, d)| *d != 0).collect();
-    if key_map.len() + deltas.len() > MAX_BATCH_KEYS {
+    let mut counter_deltas: Vec<CounterDelta> = Vec::new();
+    for (collection_id, delta) in doc_deltas {
+        if delta != 0 {
+            counter_deltas.push(CounterDelta::DocOnly {
+                collection_id,
+                delta,
+            });
+        }
+    }
+    for (index_id, delta) in index_deltas {
+        if delta != 0 {
+            counter_deltas.push(CounterDelta::Index { index_id, delta });
+        }
+    }
+    let touched_collections = catalog.counter_update(&counter_deltas).len();
+    if key_map.len() + touched_collections > MAX_BATCH_KEYS {
         return Err(DocError::BatchTooLarge(key_map.len()));
     }
     let ops: Vec<BatchOp> = key_map.into_values().collect();
-    store::commit_with_deltas(engine, catalog, ops, &deltas)
+    store::commit_with_counter_deltas(engine, catalog, ops, &counter_deltas)
 }
 
 fn insert_op(map: &mut BTreeMap<Vec<u8>, BatchOp>, op: BatchOp) -> DocResult<()> {

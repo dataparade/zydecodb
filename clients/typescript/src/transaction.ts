@@ -142,6 +142,16 @@ export class Transaction {
     );
   }
 
+  /** Stage an insert-only (put-if-absent) document write; throws ConflictError if present. */
+  async insertDocument(collection: string, docId: string, doc: unknown): Promise<void> {
+    const body = Buffer.from(JSON.stringify(doc), "utf8");
+    await this.request(
+      Cmd.DocPut,
+      encodeDocPut(collection, Buffer.from(docId, "utf8"), body, false, 0, true),
+      "DocPut",
+    );
+  }
+
   async putDocumentIfMatch(
     collection: string,
     docId: string,

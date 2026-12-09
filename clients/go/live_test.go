@@ -426,3 +426,90 @@ func TestLiveWatchIdleTimeoutIsDecoupledFromRequestTimeout(t *testing.T) {
 		t.Fatal("no change event within 10s of the write")
 	}
 }
+
+func TestLiveV15PartialIndexReturnAfterIfAbsentAndStructs(t *testing.T) {
+	c := liveClient(t)
+	defer c.Close()
+	ctx := context.Background()
+	collName := uniqueCollection()
+	coll := c.Collection(collName)
+
+	// 1. Partial unique index + sparse unique index
+	if _, err := coll.CreateIndexWithOptions(ctx, []IndexField{{Path: "email", Ascending: true}}, CreateIndexOptions{
+		Name:          "uniq_active_email",
+		Unique:        true,
+		PartialFilter: Document{"status": "active"},
+	}); err != nil {
+		t.Fatalf("create partial unique index: %v", err)
+	}
+	if _, err := coll.CreateIndexWithOptions(ctx, []IndexField{{Path: "stripe_id", Ascending: true}}, CreateIndexOptions{
+		Name:   "uniq_stripe_sparse",
+		Unique: true,
+		Sparse: true,
+	}); err != nil {
+		t.Fatalf("create sparse unique index: %v", err)
+	}
+
+	type userDoc struct {
+		ID       string  `json:"_id,omitempty"`
+		Email    string  `json:"email"`
+		Status   string  `json:"status"`
+		Credits  int     `json:"credits"`
+		StripeID *string `json:"stripe_id,omitempty"`
+	}
+
+	id1, err := coll.InsertStruct(ctx, &userDoc{ID: "u1", Email: "a@x.com", Status: "active", Credits: 5}, false, 0)
+	if err != nil || id1 != "u1" {
+		t.Fatalf("insert struct u1: id=%q err=%v", id1, err)
+	}
+	// Another inactive doc with same email and nil stripe_id must succeed.
+	if _, err := coll.InsertStruct(ctx, &userDoc{ID: "u2", Email: "a@x.com", Status: "inactive", Credits: 1}, false, 0); err != nil {
+		t.Fatalf("insert inactive duplicate email: %v", err)
+	}
+	// Duplicate active email must conflict.
+	if _, err := coll.InsertStruct(ctx, &userDoc{ID: "u3", Email: "a@x.com", Status: "active", Credits: 1}, false, 0); !IsConflict(err) {
+		t.Fatalf("expected conflict on active duplicate email, got %v", err)
+	}
+
+	// 2. GetInto & FindOneInto
+	var got userDoc
+	ok, err := coll.GetInto(ctx, "u1", &got)
+	if err != nil || !ok || got.Email != "a@x.com" || got.Credits != 5 {
+		t.Fatalf("GetInto: ok=%v err=%v got=%+v", ok, err, got)
+	}
+	var found userDoc
+	ok, err = coll.FindOneInto(ctx, Document{"status": "inactive"}, QueryOptions{}, &found)
+	if err != nil || !ok || found.ID != "u2" {
+		t.Fatalf("FindOneInto: ok=%v err=%v found=%+v", ok, err, found)
+	}
+
+	// 3. ReturnDocument: After on UpdateOne
+	res, err := coll.UpdateOneReturnAfter(ctx, Document{"_id": "u1"}, Document{"$inc": Document{"credits": 10}}, false, false)
+	if err != nil {
+		t.Fatalf("UpdateOneReturnAfter: %v", err)
+	}
+	if res.Matched != 1 || res.Modified != 1 || res.Document == nil {
+		t.Fatalf("unexpected UpdateOneReturnAfter result: %+v", res)
+	}
+	if credits, ok := res.Document["credits"].(float64); !ok || credits != 15 {
+		t.Fatalf("expected credits=15, got %#v", res.Document["credits"])
+	}
+
+	// 4. Standalone InsertOneIfAbsent and tx.InsertDocument
+	if _, err := coll.InsertOneIfAbsent(ctx, "u1", Document{"email": "dup@x.com"}, false, 0); !IsConflict(err) {
+		t.Fatalf("expected conflict on InsertOneIfAbsent existing id, got %v", err)
+	}
+	if _, err := coll.InsertOneIfAbsent(ctx, "u4", Document{"email": "new@x.com", "status": "inactive"}, false, 0); err != nil {
+		t.Fatalf("InsertOneIfAbsent new id: %v", err)
+	}
+	if _, err := c.WithTransaction(ctx, func(tx *Tx) error {
+		return tx.InsertDocument(ctx, collName, "u4", Document{"_id": "u4", "email": "x@x.com"})
+	}); !IsConflict(err) {
+		t.Fatalf("expected conflict on tx.InsertDocument existing id, got %v", err)
+	}
+	if _, err := c.WithTransaction(ctx, func(tx *Tx) error {
+		return tx.InsertDocument(ctx, collName, "u5", Document{"_id": "u5", "email": "u5@x.com", "status": "inactive"})
+	}); err != nil {
+		t.Fatalf("tx.InsertDocument new id: %v", err)
+	}
+}

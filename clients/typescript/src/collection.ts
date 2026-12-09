@@ -18,6 +18,20 @@ export interface QueryOptions {
   pageSize?: number;
 }
 
+export interface CreateIndexOptions {
+  unique?: boolean;
+  name?: string;
+  expireAfterSeconds?: number | bigint;
+  sparse?: boolean;
+  partialFilter?: Document;
+}
+
+export interface UpdateOneOptions {
+  relaxed?: boolean;
+  upsert?: boolean;
+  returnAfter?: boolean;
+}
+
 const EMPTY = Buffer.alloc(0);
 
 /**
@@ -45,7 +59,7 @@ export class Collection {
    */
   createIndex(
     fields: string[] | { path: string; ascending?: boolean }[],
-    unique = false,
+    uniqueOrOpts: boolean | CreateIndexOptions = false,
     expireAfterSeconds: number | bigint = 0,
   ): Promise<boolean> {
     const paths: string[] = [];
@@ -59,28 +73,47 @@ export class Collection {
         directions.push(f.ascending !== false);
       }
     }
-    const indexName = "by_" + paths.map((p) => p.replaceAll(".", "_")).join("_");
+    const opts: CreateIndexOptions =
+      typeof uniqueOrOpts === "boolean"
+        ? { unique: uniqueOrOpts, expireAfterSeconds }
+        : uniqueOrOpts;
+    const indexName =
+      opts.name || "by_" + paths.map((p) => p.replaceAll(".", "_")).join("_");
+    let partialBytes: Buffer | undefined;
+    if (opts.sparse || opts.partialFilter) {
+      const pf: Document = {};
+      if (opts.sparse) {
+        for (const p of paths) pf[p] = { $ne: null };
+      }
+      if (opts.partialFilter) {
+        Object.assign(pf, opts.partialFilter);
+      }
+      partialBytes = jsonBytes(pf);
+    }
     return this.client.defineIndex(
       this.name,
       indexName,
       paths,
-      unique,
+      opts.unique ?? false,
       true,
-      expireAfterSeconds,
+      opts.expireAfterSeconds ?? 0,
       directions,
+      partialBytes,
     );
   }
 
   /** Insert a document, generating "_id" if absent. Returns the id.
-   * `expiresAt` is absolute unix millis; 0 means never expires. */
+   * `expiresAt` is absolute unix millis; 0 means never expires.
+   * When `ifAbsent` is true, fails with ConflictError if `_id` already exists. */
   async insertOne(
     document: Document,
     relaxed = false,
     expiresAt: number | bigint = 0,
+    ifAbsent = false,
   ): Promise<string> {
     const id = typeof document._id === "string" && document._id ? document._id : generateId();
     const doc = { ...document, _id: id };
-    await this.client.putDocument(this.name, id, jsonBytes(doc), relaxed, expiresAt);
+    await this.client.putDocument(this.name, id, jsonBytes(doc), relaxed, expiresAt, ifAbsent);
     return id;
   }
 
@@ -144,16 +177,21 @@ export class Collection {
   updateOne(
     filter: Document,
     update: Document,
-    relaxed = false,
+    relaxedOrOpts: boolean | UpdateOneOptions = false,
     upsert = false,
   ): Promise<UpdateResult> {
+    const opts: UpdateOneOptions =
+      typeof relaxedOrOpts === "boolean"
+        ? { relaxed: relaxedOrOpts, upsert }
+        : relaxedOrOpts;
     return this.client.update(
       this.name,
       filterBytes(filter),
       jsonBytes(update),
       false,
-      relaxed,
-      upsert,
+      opts.relaxed ?? false,
+      opts.upsert ?? false,
+      opts.returnAfter ?? false,
     );
   }
 
