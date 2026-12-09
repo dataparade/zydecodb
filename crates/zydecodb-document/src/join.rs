@@ -11,7 +11,7 @@
 //! one [`SnapshotHandle`]. Every bound rejects with a named error on exceed —
 //! no spill, no silent truncation.
 
-use crate::aggregation::{AggregationLimits, LookupSpec};
+use crate::aggregation::{apply_stage_projection, AggregationLimits, LookupSpec};
 use crate::binary::{ValueView, ZDocBuilder};
 use crate::catalog::CollectionMeta;
 use crate::error::{DocError, DocResult};
@@ -47,8 +47,14 @@ pub struct JoinResult {
 /// Conservative per-entry HashMap overhead: bucket slot + two Vec headers.
 const HASH_ENTRY_OVERHEAD: usize = 48;
 
+struct HashEntry {
+    doc_id: Vec<u8>,
+    body: Vec<u8>,
+    sort_keys: Vec<Vec<u8>>,
+}
+
 struct HashSide {
-    map: HashMap<Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>>,
+    map: HashMap<Vec<u8>, Vec<HashEntry>>,
 }
 
 fn lookup_error(message: impl Into<String>) -> DocError {
@@ -138,7 +144,11 @@ fn view_to_scalar(v: &ValueView<'_>) -> DocResult<Option<Value>> {
 /// `ValueView::to_value()` directly — never JSON text — so f64 fields keep
 /// their exact bits. Legacy raw-JSON bodies parse with the workspace
 /// `float_roundtrip` decoder.
-fn stored_to_doc(stored: &[u8], doc_id: &[u8]) -> DocResult<Value> {
+pub(crate) fn stored_to_doc(stored: &[u8], doc_id: &[u8]) -> DocResult<Value> {
+    stored_to_doc_inner(stored, doc_id, true)
+}
+
+fn stored_to_doc_inner(stored: &[u8], doc_id: &[u8], inject_id: bool) -> DocResult<Value> {
     let kind = store::value_kind(stored)?;
     let payload = store::strip_value_kind(stored);
     let mut doc = if kind == store::VK_ZDOC {
@@ -151,51 +161,76 @@ fn stored_to_doc(stored: &[u8], doc_id: &[u8]) -> DocResult<Value> {
         serde_json::from_slice(payload)
             .map_err(|e| DocError::Corrupt(format!("invalid stored JSON: {e}")))?
     };
-    if let Value::Object(map) = &mut doc {
-        map.entry(planner::ID_FIELD.to_string())
-            .or_insert_with(|| Value::String(String::from_utf8_lossy(doc_id).into_owned()));
+    if inject_id {
+        if let Value::Object(map) = &mut doc {
+            map.entry(planner::ID_FIELD.to_string())
+                .or_insert_with(|| Value::String(String::from_utf8_lossy(doc_id).into_owned()));
+        }
     }
     Ok(doc)
 }
 
 /// Fetch the inner documents matching one equality probe, bounded by
 /// `max_matches_per_outer`. Documents rejected by the `$lookup` `filter` are
-/// skipped before the bound is charged. Returns the surviving JSON bodies in
-/// index order.
+/// skipped before the bound is charged. Applies inner `projection`, `sort`,
+/// and `limit` before returning.
 fn fetch_inner_matches(
     snap: &SnapshotHandle,
     prefix: &[u8],
     inner: &CollectionMeta,
     path: &AccessPath,
-    filter: &Filter,
+    spec: &LookupSpec,
     max_matches: usize,
 ) -> DocResult<Vec<Value>> {
     let doc_prefix = keys::doc_prefix(prefix, inner.id);
-    let mut docs: Vec<Value> = Vec::new();
-    let push = |stored: &[u8], doc_id: &[u8], docs: &mut Vec<Value>| -> DocResult<()> {
-        if docs.len() >= max_matches {
+    let mut entries: Vec<(Vec<Vec<u8>>, Value)> = Vec::new();
+    let early_limit = if spec.sort.is_empty() {
+        spec.limit
+    } else {
+        None
+    };
+
+    let push = |stored: &[u8],
+                doc_id: &[u8],
+                entries: &mut Vec<(Vec<Vec<u8>>, Value)>|
+     -> DocResult<()> {
+        if entries.len() >= max_matches {
             return Err(lookup_error(format!(
                 "more than {max_matches} matches for one outer document"
             )));
         }
-        docs.push(stored_to_doc(stored, doc_id)?);
+        let sort_keys = if spec.sort.is_empty() {
+            Vec::new()
+        } else {
+            query::extract_sort_keys(stored, &spec.sort)
+        };
+        let mut doc = stored_to_doc(stored, doc_id)?;
+        if let Some(proj) = &spec.projection {
+            doc = apply_stage_projection(&doc, proj);
+        }
+        entries.push((sort_keys, doc));
         Ok(())
     };
     let keep = |stored: &[u8], doc_id: &[u8]| -> DocResult<bool> {
-        store::with_stored_view(stored, |v| Ok(filter.matches(v, Some(doc_id))))
+        store::with_stored_view(stored, |v| Ok(spec.filter.matches(v, Some(doc_id))))
     };
     match path {
         AccessPath::ById(id) => {
             let dk = keys::doc_key(prefix, inner.id, id);
             if let Some(stored) = snap.get(&dk)? {
                 if keep(&stored, id)? {
-                    push(&stored, id, &mut docs)?;
+                    push(&stored, id, &mut entries)?;
                 }
             }
         }
         AccessPath::IndexScan { lo, hi, .. } => {
             let iter = snap.scan(lo.clone(), hi.clone())?;
             for item in iter {
+                if let Some(lim) = early_limit {
+                    if entries.len() >= lim {
+                        break;
+                    }
+                }
                 let (_ikey, doc_id) = item?;
                 let mut dk = doc_prefix.clone();
                 dk.extend_from_slice(&doc_id);
@@ -204,7 +239,7 @@ fn fetch_inner_matches(
                 // corruption, for parity with the residual-check philosophy).
                 if let Some(stored) = snap.get(&dk)? {
                     if keep(&stored, &doc_id)? {
-                        push(&stored, &doc_id, &mut docs)?;
+                        push(&stored, &doc_id, &mut entries)?;
                     }
                 }
             }
@@ -215,16 +250,21 @@ fn fetch_inner_matches(
             ));
         }
     }
-    Ok(docs)
+    if !spec.sort.is_empty() {
+        entries.sort_by(|a, b| query::compare_sort_keys(&a.0, &b.0, &spec.sort));
+    }
+    if let Some(lim) = spec.limit {
+        entries.truncate(lim);
+    }
+    Ok(entries.into_iter().map(|(_, doc)| doc).collect())
 }
 
 /// One bounded inner-collection scan into a hash map keyed by the same
 /// scalar encoding the index would use. The `$lookup` `filter` plans and
 /// residual-checks the scan, so rejected documents never enter the map or
 /// count toward `max_hash_bytes`; they still count toward the `max_scan_docs`
-/// candidate bound. Missing / non-scalar `foreignField` values are unjoinable
-/// and skipped. Rejects the moment retained state would exceed
-/// `max_hash_bytes`.
+/// candidate bound. When `projection` is set, only projected ZDoc bytes are
+/// retained in the hash table so excluded blobs do not inflate `max_hash_bytes`.
 fn build_hash_side(
     snap: &SnapshotHandle,
     prefix: &[u8],
@@ -232,7 +272,7 @@ fn build_hash_side(
     spec: &LookupSpec,
     limits: AggregationLimits,
 ) -> DocResult<HashSide> {
-    let mut map: HashMap<Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>> = HashMap::new();
+    let mut map: HashMap<Vec<u8>, Vec<HashEntry>> = HashMap::new();
     let mut hash_bytes = 0usize;
     query::visit_planned_matches_bounded_coll(
         snap,
@@ -250,10 +290,27 @@ fn build_hash_side(
                 return Ok(true);
             };
             let key = encode_join_key(&v);
-            let stored_owned = stored.to_vec();
+            let sort_keys = if spec.sort.is_empty() {
+                Vec::new()
+            } else {
+                query::extract_sort_keys(stored, &spec.sort)
+            };
+            let body = if let Some(proj) = &spec.projection {
+                let doc = stored_to_doc(stored, &doc_id)?;
+                let projected = apply_stage_projection(&doc, proj);
+                let zdoc = ZDocBuilder::from_value(&projected);
+                let mut buf = Vec::with_capacity(1 + zdoc.len());
+                buf.push(store::VK_ZDOC);
+                buf.extend_from_slice(&zdoc);
+                buf
+            } else {
+                stored.to_vec()
+            };
+            let sort_key_bytes: usize = sort_keys.iter().map(|k| k.len()).sum();
             let add = HASH_ENTRY_OVERHEAD
-                + stored_owned.len()
+                + body.len()
                 + doc_id.len()
+                + sort_key_bytes
                 + if map.contains_key(&key) { 0 } else { key.len() };
             let next = hash_bytes
                 .checked_add(add)
@@ -265,14 +322,23 @@ fn build_hash_side(
                 )));
             }
             hash_bytes = next;
-            map.entry(key).or_default().push((doc_id, stored_owned));
+            map.entry(key).or_default().push(HashEntry {
+                doc_id,
+                body,
+                sort_keys,
+            });
             Ok(true)
         },
     )?;
     Ok(HashSide { map })
 }
 
-fn fetch_hash_matches(side: &HashSide, value: &Value, max_matches: usize) -> DocResult<Vec<Value>> {
+fn fetch_hash_matches(
+    side: &HashSide,
+    value: &Value,
+    spec: &LookupSpec,
+    max_matches: usize,
+) -> DocResult<Vec<Value>> {
     let key = encode_join_key(value);
     let Some(entries) = side.map.get(&key) else {
         return Ok(Vec::new());
@@ -282,10 +348,27 @@ fn fetch_hash_matches(side: &HashSide, value: &Value, max_matches: usize) -> Doc
             "more than {max_matches} matches for one outer document"
         )));
     }
-    entries
-        .iter()
-        .map(|(id, stored)| stored_to_doc(stored, id))
-        .collect()
+    let inject_id = spec.projection.is_none();
+    if spec.sort.is_empty() {
+        let take = spec.limit.unwrap_or(entries.len()).min(entries.len());
+        entries
+            .iter()
+            .take(take)
+            .map(|e| stored_to_doc_inner(&e.body, &e.doc_id, inject_id))
+            .collect()
+    } else {
+        let mut order: Vec<usize> = (0..entries.len()).collect();
+        order.sort_by(|&a, &b| {
+            query::compare_sort_keys(&entries[a].sort_keys, &entries[b].sort_keys, &spec.sort)
+        });
+        if let Some(lim) = spec.limit {
+            order.truncate(lim);
+        }
+        order
+            .into_iter()
+            .map(|i| stored_to_doc_inner(&entries[i].body, &entries[i].doc_id, inject_id))
+            .collect()
+    }
 }
 
 fn join_value_for_outer(
@@ -356,6 +439,14 @@ pub fn execute_lookup(
     post_filter: &Filter,
     limits: AggregationLimits,
 ) -> DocResult<JoinResult> {
+    if let Some(lim) = spec.limit {
+        if lim > limits.max_matches_per_outer {
+            return Err(lookup_error(format!(
+                "$lookup limit {lim} exceeds max_matches_per_outer {}",
+                limits.max_matches_per_outer
+            )));
+        }
+    }
     let strategy = select_strategy(inner, &spec.foreign_field, limits)?;
     let hash_side = if strategy == JoinStrategy::Hash {
         Some(build_hash_side(snap, prefix, inner, spec, limits)?)
@@ -391,13 +482,14 @@ pub fn execute_lookup(
                             prefix,
                             inner,
                             &path,
-                            &spec.filter,
+                            spec,
                             limits.max_matches_per_outer,
                         )?
                     }
                     JoinStrategy::Hash => fetch_hash_matches(
                         hash_side.as_ref().expect("hash side built"),
                         v,
+                        spec,
                         limits.max_matches_per_outer,
                     )?,
                 },

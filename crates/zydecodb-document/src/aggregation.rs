@@ -16,8 +16,9 @@ use std::collections::BTreeMap;
 use std::mem::size_of;
 use zydecodb_engine::SnapshotHandle;
 
-pub const MAX_PIPELINE_STAGES: usize = 4;
+pub const MAX_PIPELINE_STAGES: usize = 8;
 pub const MAX_ACCUMULATORS: usize = 16;
+pub const MAX_SORT_FIELDS: usize = 64;
 pub const MAX_PIPELINE_BYTES: usize = 64 * 1024;
 
 pub const DEFAULT_MAX_SCAN_DOCS: usize = 100_000;
@@ -58,21 +59,51 @@ impl Default for AggregationLimits {
     }
 }
 
+/// One sort term: `(dotted_field_path, ascending)`.
+pub type SortKey = (String, bool);
+
+/// Top-level include/exclude field projection for `$lookup.projection` and `$project`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectSpec {
+    pub projection: query::Projection,
+    pub exclude_id: bool,
+}
+
+/// Apply a [`ProjectSpec`] to a materialized JSON document.
+pub(crate) fn apply_stage_projection(doc: &Value, spec: &ProjectSpec) -> Value {
+    let mut out = query::apply_projection(doc, &Some(spec.projection.clone()));
+    if spec.exclude_id {
+        if let Value::Object(map) = &mut out {
+            map.remove(crate::planner::ID_FIELD);
+        }
+    }
+    out
+}
+
+/// Bounded post-stages applied in declared order after `$match`/`$lookup`/`$group`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PostStage {
+    Project(ProjectSpec),
+    Sort(Vec<SortKey>),
+    Skip(usize),
+    Limit(usize),
+}
+
 /// Parsed, validated aggregation pipeline.
 ///
-/// Legal shapes (see `docs/DESIGN-joins.md`):
-/// `[$group]`, `[$match, $group]`, `[$lookup]`, `[$lookup, $group]`,
-/// `[$lookup, $match]`, `[$lookup, $match, $group]`, `[$match, $lookup]`,
-/// `[$match, $lookup, $group]`, `[$match, $lookup, $match]`,
-/// `[$match, $lookup, $match, $group]`. `$lookup` appears at most once and
-/// never after `$group`; a `$match` after `$lookup` runs on the joined
-/// documents (outer plus the `as` array).
+/// Legal stage order:
+/// leading `$match` (optional) -> `$lookup` (optional) -> post-join `$match` (optional)
+/// -> `$group` (optional) -> post-stages (`$sort`, `$skip`, `$limit`, plus `$project`
+/// at most once anywhere in the post-stage suffix, applied in declared order).
+/// Every stage appears at most once; the pipeline must contain at least one
+/// non-leading-`$match` stage.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AggregationPipeline {
     pub filter: Filter,
     pub lookup: Option<LookupSpec>,
     pub post_filter: Filter,
     pub group: Option<GroupSpec>,
+    pub post_stages: Vec<PostStage>,
 }
 
 impl AggregationPipeline {
@@ -83,8 +114,8 @@ impl AggregationPipeline {
 }
 
 /// A parsed `$lookup` stage: equality left-outer join against one collection
-/// under the same tenant prefix, with an optional residual filter applied to
-/// inner documents before they are attached.
+/// under the same tenant prefix, with optional residual `filter`, `projection`,
+/// `sort`, and `limit` applied to inner documents before they are attached.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LookupSpec {
     pub from: String,
@@ -92,6 +123,9 @@ pub struct LookupSpec {
     pub foreign_field: String,
     pub as_field: String,
     pub filter: Filter,
+    pub projection: Option<ProjectSpec>,
+    pub sort: Vec<SortKey>,
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,10 +194,10 @@ fn parse_field_reference(value: &Value, context: &str) -> DocResult<String> {
     Ok(path.to_string())
 }
 
-/// Parse the strict pipeline grammar: optional leading `$match`, optional
-/// `$lookup`, optional post-join `$match`, optional `$group` — at least one
-/// stage, `$lookup` at most once and never after `$group`, `$group` last, and
-/// a `$lookup`-free pipeline must end in `$group`.
+/// Parse the strict pipeline grammar:
+/// optional leading `$match`, optional `$lookup`, optional post-join `$match`,
+/// optional `$group`, followed by optional post-stages (`$sort`, `$skip`, `$limit`,
+/// and `$project` once anywhere in the post-stage suffix).
 pub fn parse_pipeline(bytes: &[u8]) -> DocResult<AggregationPipeline> {
     if bytes.len() > MAX_PIPELINE_BYTES {
         return Err(bad_aggregation(format!(
@@ -186,6 +220,13 @@ pub fn parse_pipeline(bytes: &[u8]) -> DocResult<AggregationPipeline> {
     let mut post_filter = Filter::MatchAll;
     let mut post_filter_seen = false;
     let mut group: Option<GroupSpec> = None;
+    let mut post_stages: Vec<PostStage> = Vec::new();
+    let mut in_post_stages = false;
+    let mut project_seen = false;
+    let mut sort_seen = false;
+    let mut skip_seen = false;
+    let mut limit_seen = false;
+
     for (i, stage) in stages.iter().enumerate() {
         let operator = stage_operator(stage)?;
         match operator {
@@ -194,7 +235,7 @@ pub fn parse_pipeline(bytes: &[u8]) -> DocResult<AggregationPipeline> {
                     filter = Filter::parse(one_stage(stage, "$match")?)?;
                     continue;
                 }
-                if lookup.is_none() || group.is_some() {
+                if lookup.is_none() || group.is_some() || in_post_stages {
                     return Err(bad_aggregation(
                         "$match must be the first stage or directly follow $lookup",
                     ));
@@ -211,8 +252,10 @@ pub fn parse_pipeline(bytes: &[u8]) -> DocResult<AggregationPipeline> {
                 if lookup.is_some() {
                     return Err(bad_aggregation("$lookup may appear at most once"));
                 }
-                if group.is_some() {
-                    return Err(bad_aggregation("$lookup must not follow $group"));
+                if group.is_some() || in_post_stages {
+                    return Err(bad_aggregation(
+                        "$lookup must not follow $group or post-stages",
+                    ));
                 }
                 lookup = Some(parse_lookup(one_stage(stage, "$lookup")?)?);
             }
@@ -220,19 +263,63 @@ pub fn parse_pipeline(bytes: &[u8]) -> DocResult<AggregationPipeline> {
                 if group.is_some() {
                     return Err(bad_aggregation("$group may appear at most once"));
                 }
-                if i + 1 != stages.len() {
-                    return Err(bad_aggregation("$group must be the last stage"));
+                if in_post_stages {
+                    return Err(bad_aggregation(
+                        "$group must precede $sort, $skip, $limit, and $project",
+                    ));
                 }
                 group = Some(parse_group(one_stage(stage, "$group")?)?);
+            }
+            "$project" => {
+                if project_seen {
+                    return Err(bad_aggregation("$project may appear at most once"));
+                }
+                let spec = parse_projection(one_stage(stage, "$project")?, "$project")?;
+                in_post_stages = true;
+                project_seen = true;
+                post_stages.push(PostStage::Project(spec));
+            }
+            "$sort" => {
+                if sort_seen {
+                    return Err(bad_aggregation("$sort may appear at most once"));
+                }
+                if skip_seen || limit_seen {
+                    return Err(bad_aggregation("$sort must precede $skip and $limit"));
+                }
+                let keys = parse_sort(one_stage(stage, "$sort")?, "$sort")?;
+                in_post_stages = true;
+                sort_seen = true;
+                post_stages.push(PostStage::Sort(keys));
+            }
+            "$skip" => {
+                if skip_seen {
+                    return Err(bad_aggregation("$skip may appear at most once"));
+                }
+                if limit_seen {
+                    return Err(bad_aggregation("$skip must precede $limit"));
+                }
+                let n = parse_skip(one_stage(stage, "$skip")?)?;
+                in_post_stages = true;
+                skip_seen = true;
+                post_stages.push(PostStage::Skip(n));
+            }
+            "$limit" => {
+                if limit_seen {
+                    return Err(bad_aggregation("$limit may appear at most once"));
+                }
+                let n = parse_positive_usize(one_stage(stage, "$limit")?, "$limit")?;
+                in_post_stages = true;
+                limit_seen = true;
+                post_stages.push(PostStage::Limit(n));
             }
             other => {
                 return Err(bad_aggregation(format!("unsupported stage '{other}'")));
             }
         }
     }
-    if lookup.is_none() && group.is_none() {
+    if lookup.is_none() && group.is_none() && post_stages.is_empty() {
         return Err(bad_aggregation(
-            "pipeline must contain one $group, optionally preceded by one $match",
+            "pipeline must contain at least one stage beyond a bare $match",
         ));
     }
     Ok(AggregationPipeline {
@@ -240,7 +327,137 @@ pub fn parse_pipeline(bytes: &[u8]) -> DocResult<AggregationPipeline> {
         lookup,
         post_filter,
         group,
+        post_stages,
     })
+}
+
+fn parse_projection(value: &Value, context: &str) -> DocResult<ProjectSpec> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| bad_aggregation(format!("{context} must be a JSON object")))?;
+    if object.is_empty() {
+        return Err(bad_aggregation(format!("{context} must not be empty")));
+    }
+    let mut includes: Vec<String> = Vec::new();
+    let mut excludes: Vec<String> = Vec::new();
+    let mut id_flag: Option<bool> = None;
+
+    for (field, flag) in object {
+        if !valid_path(field) {
+            return Err(bad_aggregation(format!(
+                "{context}: invalid field path '{field}'"
+            )));
+        }
+        let include = match flag {
+            Value::Bool(b) => *b,
+            Value::Number(n) if n.as_i64() == Some(1) => true,
+            Value::Number(n) if n.as_i64() == Some(0) => false,
+            _ => {
+                return Err(bad_aggregation(format!(
+                    "{context}: field '{field}' must be 0, 1, false, or true"
+                )));
+            }
+        };
+        if field == crate::planner::ID_FIELD {
+            id_flag = Some(include);
+        } else if include {
+            includes.push(field.clone());
+        } else {
+            excludes.push(field.clone());
+        }
+    }
+
+    if !includes.is_empty() && !excludes.is_empty() {
+        return Err(bad_aggregation(format!(
+            "{context}: cannot mix include and exclude fields"
+        )));
+    }
+    if !excludes.is_empty() && id_flag == Some(true) {
+        return Err(bad_aggregation(format!(
+            "{context}: cannot mix exclude fields with _id: 1"
+        )));
+    }
+
+    if !includes.is_empty() {
+        Ok(ProjectSpec {
+            projection: query::Projection::Include(includes),
+            exclude_id: id_flag == Some(false),
+        })
+    } else if !excludes.is_empty() {
+        let exclude_id = id_flag == Some(false);
+        if exclude_id {
+            excludes.push(crate::planner::ID_FIELD.to_string());
+        }
+        Ok(ProjectSpec {
+            projection: query::Projection::Exclude(excludes),
+            exclude_id,
+        })
+    } else {
+        // Only `_id` was specified.
+        if id_flag == Some(true) {
+            Ok(ProjectSpec {
+                projection: query::Projection::Include(vec![crate::planner::ID_FIELD.to_string()]),
+                exclude_id: false,
+            })
+        } else {
+            Ok(ProjectSpec {
+                projection: query::Projection::Exclude(vec![crate::planner::ID_FIELD.to_string()]),
+                exclude_id: true,
+            })
+        }
+    }
+}
+
+fn parse_sort(value: &Value, context: &str) -> DocResult<Vec<SortKey>> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| bad_aggregation(format!("{context} must be a JSON object")))?;
+    if object.is_empty() {
+        return Err(bad_aggregation(format!("{context} must not be empty")));
+    }
+    if object.len() > MAX_SORT_FIELDS {
+        return Err(bad_aggregation(format!(
+            "{context}: field count exceeds {MAX_SORT_FIELDS}"
+        )));
+    }
+    let mut keys = Vec::with_capacity(object.len());
+    for (field, dir) in object {
+        if !valid_path(field) {
+            return Err(bad_aggregation(format!(
+                "{context}: invalid field path '{field}'"
+            )));
+        }
+        let ascending = match dir.as_i64() {
+            Some(1) => true,
+            Some(-1) => false,
+            _ => {
+                return Err(bad_aggregation(format!(
+                    "{context}: direction for '{field}' must be 1 or -1"
+                )));
+            }
+        };
+        keys.push((field.clone(), ascending));
+    }
+    Ok(keys)
+}
+
+fn parse_skip(value: &Value) -> DocResult<usize> {
+    let n = value
+        .as_u64()
+        .ok_or_else(|| bad_aggregation("$skip must be a non-negative integer"))?;
+    usize::try_from(n).map_err(|_| bad_aggregation("$skip exceeds platform usize"))
+}
+
+fn parse_positive_usize(value: &Value, context: &str) -> DocResult<usize> {
+    let n = value
+        .as_u64()
+        .ok_or_else(|| bad_aggregation(format!("{context} must be a positive integer")))?;
+    if n == 0 {
+        return Err(bad_aggregation(format!(
+            "{context} must be a positive integer"
+        )));
+    }
+    usize::try_from(n).map_err(|_| bad_aggregation(format!("{context} exceeds platform usize")))
 }
 
 /// The single operator key of a stage object.
@@ -257,8 +474,7 @@ fn stage_operator(stage: &Value) -> DocResult<&str> {
 }
 
 /// Parse a `$lookup` body: `from`, `localField`, `foreignField`, `as` are
-/// required; `filter` (a normal filter object applied to inner documents) is
-/// optional. No other keys.
+/// required; `filter`, `projection`, `sort`, and `limit` are optional. No other keys.
 fn parse_lookup(value: &Value) -> DocResult<LookupSpec> {
     let object = value
         .as_object()
@@ -266,7 +482,14 @@ fn parse_lookup(value: &Value) -> DocResult<LookupSpec> {
     for key in object.keys() {
         if !matches!(
             key.as_str(),
-            "from" | "localField" | "foreignField" | "as" | "filter"
+            "from"
+                | "localField"
+                | "foreignField"
+                | "as"
+                | "filter"
+                | "projection"
+                | "sort"
+                | "limit"
         ) {
             return Err(bad_aggregation(format!("$lookup: unknown key '{key}'")));
         }
@@ -301,12 +524,27 @@ fn parse_lookup(value: &Value) -> DocResult<LookupSpec> {
         }
         None => Filter::MatchAll,
     };
+    let projection = match object.get("projection") {
+        Some(v) => Some(parse_projection(v, "$lookup 'projection'")?),
+        None => None,
+    };
+    let sort = match object.get("sort") {
+        Some(v) => parse_sort(v, "$lookup 'sort'")?,
+        None => Vec::new(),
+    };
+    let limit = match object.get("limit") {
+        Some(v) => Some(parse_positive_usize(v, "$lookup 'limit'")?),
+        None => None,
+    };
     Ok(LookupSpec {
         from: from.to_string(),
         local_field: local_field.to_string(),
         foreign_field: foreign_field.to_string(),
         as_field: as_field.to_string(),
         filter,
+        projection,
+        sort,
+        limit,
     })
 }
 
@@ -766,7 +1004,7 @@ pub fn execute_aggregation_coll(
     pipeline: &AggregationPipeline,
     limits: AggregationLimits,
 ) -> DocResult<AggregationResult> {
-    let (rows, scanned_docs, matched_docs, memory_bytes) = match &pipeline.lookup {
+    let (mut rows, scanned_docs, matched_docs, mut memory_bytes) = match &pipeline.lookup {
         Some(spec) => {
             let inner = inner.ok_or_else(|| DocError::CollectionNotFound(spec.from.clone()))?;
             let join = crate::join::execute_lookup(
@@ -802,27 +1040,101 @@ pub fn execute_aggregation_coll(
                 ),
             }
         }
-        None => {
-            let spec = pipeline
-                .group
-                .as_ref()
-                .ok_or_else(|| bad_aggregation("pipeline requires a $group stage"))?;
-            let mut engine = GroupEngine::new(spec, limits);
-            let stats = query::visit_planned_matches_bounded_coll(
-                snap,
-                prefix,
-                outer,
-                &pipeline.filter,
-                limits.max_scan_docs,
-                |_doc_id, stored| {
-                    store::with_stored_view(stored, |root| engine.add(root))?;
-                    Ok(true)
-                },
-            )?;
-            let (rows, memory_bytes) = engine.finish()?;
-            (rows, stats.candidates, stats.matches, memory_bytes)
-        }
+        None => match &pipeline.group {
+            Some(spec) => {
+                let mut engine = GroupEngine::new(spec, limits);
+                let stats = query::visit_planned_matches_bounded_coll(
+                    snap,
+                    prefix,
+                    outer,
+                    &pipeline.filter,
+                    limits.max_scan_docs,
+                    |_doc_id, stored| {
+                        store::with_stored_view(stored, |root| engine.add(root))?;
+                        Ok(true)
+                    },
+                )?;
+                let (rows, memory_bytes) = engine.finish()?;
+                (rows, stats.candidates, stats.matches, memory_bytes)
+            }
+            None => {
+                let mut docs = Vec::new();
+                let mut mem = 0usize;
+                let stats = query::visit_planned_matches_bounded_coll(
+                    snap,
+                    prefix,
+                    outer,
+                    &pipeline.filter,
+                    limits.max_scan_docs,
+                    |doc_id, stored| {
+                        let doc = crate::join::stored_to_doc(stored, &doc_id)?;
+                        let est = serde_json::to_vec(&doc).map(|v| v.len()).unwrap_or(0);
+                        let next = mem
+                            .checked_add(est)
+                            .ok_or_else(|| bad_aggregation("memory accounting overflow"))?;
+                        if next > limits.max_memory_bytes {
+                            return Err(bad_aggregation(format!(
+                                "pipeline state exceeds {} bytes",
+                                limits.max_memory_bytes
+                            )));
+                        }
+                        mem = next;
+                        docs.push(doc);
+                        Ok(true)
+                    },
+                )?;
+                (docs, stats.candidates, stats.matches, mem)
+            }
+        },
     };
+
+    for stage in &pipeline.post_stages {
+        match stage {
+            PostStage::Project(spec) => {
+                for row in &mut rows {
+                    *row = apply_stage_projection(row, spec);
+                }
+            }
+            PostStage::Sort(sort_keys) => {
+                let max_sort_rows = limits.max_scan_docs.min(query::MAX_SORT_BUFFER);
+                if rows.len() > max_sort_rows {
+                    return Err(bad_aggregation(format!(
+                        "$sort row count {} exceeds max {max_sort_rows}",
+                        rows.len()
+                    )));
+                }
+                let mut keyed: Vec<(Vec<Vec<u8>>, Value)> = Vec::with_capacity(rows.len());
+                let mut sort_bytes = 0usize;
+                for row in rows.drain(..) {
+                    let keys = query::extract_sort_keys_from_value(&row, sort_keys);
+                    let added: usize = keys.iter().map(|k| k.len() + size_of::<Vec<u8>>()).sum();
+                    sort_bytes = sort_bytes
+                        .checked_add(added)
+                        .ok_or_else(|| bad_aggregation("memory accounting overflow"))?;
+                    if sort_bytes > limits.max_memory_bytes {
+                        return Err(bad_aggregation(format!(
+                            "$sort buffer exceeds {} bytes",
+                            limits.max_memory_bytes
+                        )));
+                    }
+                    keyed.push((keys, row));
+                }
+                memory_bytes = memory_bytes.max(sort_bytes);
+                keyed.sort_by(|a, b| query::compare_sort_keys(&a.0, &b.0, sort_keys));
+                rows = keyed.into_iter().map(|(_, row)| row).collect();
+            }
+            PostStage::Skip(n) => {
+                if *n >= rows.len() {
+                    rows.clear();
+                } else if *n > 0 {
+                    rows.drain(..*n);
+                }
+            }
+            PostStage::Limit(n) => {
+                rows.truncate(*n);
+            }
+        }
+    }
 
     let result_bytes = serde_json::to_vec(&rows)
         .map_err(|e| DocError::Corrupt(format!("aggregation result serialization failed: {e}")))?
