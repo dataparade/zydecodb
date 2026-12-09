@@ -72,6 +72,7 @@ impl Client {
             unique,
             expire_after_seconds: 0,
             directions: directions.to_vec(),
+            partial_filter: Vec::new(),
         }
         .encode();
         let (status, body) = self.request_retrying(Command::IndexDef, payload)?;
@@ -95,6 +96,7 @@ impl Client {
             body: body_json.to_vec(),
             relaxed: false,
             expires_at: 0,
+            if_absent: false,
         }
         .encode();
         let (status, resp) = self.request_retrying(Command::DocPut, payload)?;

@@ -36,6 +36,8 @@ class Collection:
         unique: bool = False,
         name: Optional[str] = None,
         expire_after_seconds: int = 0,
+        sparse: bool = False,
+        partial_filter: Optional[dict] = None,
     ) -> bool:
         """Create a secondary index over one or more dotted field paths. Returns
         False if it already existed. ``expire_after_seconds`` marks a TTL index
@@ -54,6 +56,14 @@ class Collection:
                 paths.append(str(f))
                 dirs.append(True)
         index_name = name or "by_" + "_".join(p.replace(".", "_") for p in paths)
+        pf: Optional[dict] = None
+        if sparse or partial_filter:
+            pf = {}
+            if sparse:
+                for p in paths:
+                    pf[p] = {"$ne": None}
+            if partial_filter:
+                pf.update(partial_filter)
         return self._c.define_index(
             self._name,
             index_name,
@@ -61,15 +71,22 @@ class Collection:
             unique=unique,
             expire_after_seconds=expire_after_seconds,
             directions=dirs,
+            partial_filter=pf,
         )
 
     # --- writes ---
 
     def insert_one(
-        self, document: dict, *, relaxed: bool = False, expires_at: int = 0
+        self,
+        document: dict,
+        *,
+        relaxed: bool = False,
+        expires_at: int = 0,
+        if_absent: bool = False,
     ) -> str:
         """Insert a document, generating ``_id`` if absent. Returns the id.
-        Raises `ConflictError` if a unique index would be violated.
+        Raises `ConflictError` if a unique index would be violated (or if
+        ``if_absent=True`` and ``_id`` already exists).
         ``expires_at`` is absolute unix millis; ``0`` means never."""
         from .client import generate_id
 
@@ -77,7 +94,12 @@ class Collection:
         doc_id = str(doc.get("_id") or generate_id())
         doc["_id"] = doc_id
         self._c.put_document(
-            self._name, doc_id, doc, relaxed=relaxed, expires_at=expires_at
+            self._name,
+            doc_id,
+            doc,
+            relaxed=relaxed,
+            expires_at=expires_at,
+            if_absent=if_absent,
         )
         return doc_id
 
@@ -134,10 +156,22 @@ class Collection:
         )
 
     def update_one(
-        self, filt: dict, update: dict, *, relaxed: bool = False, upsert: bool = False
+        self,
+        filt: dict,
+        update: dict,
+        *,
+        relaxed: bool = False,
+        upsert: bool = False,
+        return_after: bool = False,
     ) -> dict:
         return self._c.update(
-            self._name, filt, update, multi=False, relaxed=relaxed, upsert=upsert
+            self._name,
+            filt,
+            update,
+            multi=False,
+            relaxed=relaxed,
+            upsert=upsert,
+            return_after=return_after,
         )
 
     def update_many(

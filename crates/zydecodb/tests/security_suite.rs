@@ -467,6 +467,7 @@ fn doc_and_kv_prefix_acl() {
         unique: false,
         expire_after_seconds: 0,
         directions: vec![true],
+        partial_filter: Vec::new(),
     };
     write_request(
         &mut stream,
@@ -480,6 +481,7 @@ fn doc_and_kv_prefix_acl() {
         body: br#"{"n":1}"#.to_vec(),
         relaxed: false,
         expires_at: 0,
+        if_absent: false,
     };
     write_request(
         &mut stream,
@@ -524,6 +526,7 @@ fn raw_kv_rejects_document_alias_keys() {
         unique: false,
         expire_after_seconds: 0,
         directions: vec![true],
+        partial_filter: Vec::new(),
     };
     write_request(
         &mut stream,
@@ -536,6 +539,7 @@ fn raw_kv_rejects_document_alias_keys() {
         body: br#"{"n":1}"#.to_vec(),
         relaxed: false,
         expires_at: 0,
+        if_absent: false,
     };
     write_request(
         &mut stream,
@@ -665,6 +669,7 @@ fn sort_buffer_cap_configurable() {
         unique: false,
         expire_after_seconds: 0,
         directions: vec![true],
+        partial_filter: Vec::new(),
     };
     write_request(
         &mut stream,
@@ -679,6 +684,7 @@ fn sort_buffer_cap_configurable() {
             body: format!("{{\"n\":{i},\"m\":{}}}", 10 - i).into_bytes(),
             relaxed: false,
             expires_at: 0,
+            if_absent: false,
         };
         write_request(
             &mut stream,

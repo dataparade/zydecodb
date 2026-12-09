@@ -278,3 +278,59 @@ test("watch idle timeout is decoupled from request timeout", { skip }, async (t)
     db.close();
   }
 });
+
+test("v1.5 partial/sparse index, returnAfter, and ifAbsent", { skip }, async () => {
+  const db = newClient();
+  const collName = uniqueCollection();
+  const coll = db.collection(collName);
+  try {
+    await coll.createIndex(["email"], {
+      unique: true,
+      name: "uniq_active_email",
+      partialFilter: { status: "active" },
+    });
+    await coll.createIndex(["stripe_id"], {
+      unique: true,
+      name: "uniq_stripe_sparse",
+      sparse: true,
+    });
+
+    await coll.insertOne({ _id: "u1", email: "a@x.com", status: "active", credits: 5 });
+    await coll.insertOne({ _id: "u2", email: "a@x.com", status: "inactive", credits: 1 });
+    await assert.rejects(
+      () => coll.insertOne({ _id: "u3", email: "a@x.com", status: "active", credits: 1 }),
+      ConflictError,
+    );
+
+    const res = await coll.updateOne(
+      { _id: "u1" },
+      { $inc: { credits: 10 } },
+      { returnAfter: true },
+    );
+    assert.equal(res.matched, 1);
+    assert.equal(res.modified, 1);
+    assert.equal(res.document?.credits, 15);
+
+    await assert.rejects(
+      () => coll.insertOne({ _id: "u1", email: "dup@x.com" }, false, 0, true),
+      ConflictError,
+    );
+    await coll.insertOne({ _id: "u4", email: "u4@x.com", status: "inactive" }, false, 0, true);
+
+    await assert.rejects(
+      () =>
+        db.withTransaction(async (tx) => {
+          await tx.insertDocument(collName, "u4", { _id: "u4", email: "x@x.com" });
+        }),
+      ConflictError,
+    );
+
+    await db.withTransaction(async (tx) => {
+      await tx.insertDocument(collName, "u5", { _id: "u5", email: "u5@x.com", status: "inactive" });
+    });
+    const u5 = await coll.get("u5");
+    assert.equal(u5?.email, "u5@x.com");
+  } finally {
+    db.close();
+  }
+});

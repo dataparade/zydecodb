@@ -75,6 +75,7 @@ fn define_index_directed(
         unique: false,
         expire_after_seconds,
         directions: directions.to_vec(),
+        partial_filter: Vec::new(),
     };
     let resp = roundtrip(s, &RequestEnvelope::new(Command::IndexDef, p.encode()));
     assert_eq!(resp.status, Status::Ok, "IndexDef failed");
@@ -97,6 +98,7 @@ fn doc_put_expires(
         body: body.as_bytes().to_vec(),
         relaxed: false,
         expires_at,
+        if_absent: false,
     };
     let resp = roundtrip(s, &RequestEnvelope::new(Command::DocPut, p.encode()));
     assert_eq!(resp.status, Status::Ok, "DocPut failed");
@@ -149,6 +151,7 @@ fn update_opts(
         multi,
         relaxed: false,
         upsert,
+        return_after: false,
     };
     let resp = roundtrip(s, &RequestEnvelope::new(Command::Update, p.encode()));
     assert_eq!(resp.status, Status::Ok, "Update failed: {:?}", resp);
@@ -1039,6 +1042,7 @@ fn filtered_positional_set_over_wire() {
                 multi: false,
                 relaxed: false,
                 upsert: false,
+                return_after: false,
             }
             .encode(),
         ),
@@ -1129,6 +1133,100 @@ fn directional_index_streams_desc_sort_over_wire() {
         .map(|r| String::from_utf8(r.doc_id.clone()).unwrap())
         .collect();
     assert_eq!(ids, vec!["b", "c", "a"]);
+
+    *shutdown.lock().unwrap() = true;
+    handle.join().unwrap();
+}
+
+#[test]
+fn update_one_return_after_and_doc_put_if_absent_over_wire() {
+    let (addr, shutdown, handle) = spawn_ephemeral_server();
+    let mut s = connect(addr);
+
+    // Standalone DocPut with if_absent=true inserts once, conflicts on second attempt.
+    let insert_req = RequestEnvelope::new(
+        Command::DocPut,
+        wire::DocPutPayload {
+            collection: "users".into(),
+            doc_id: b"u1".to_vec(),
+            body: br#"{"credits":5}"#.to_vec(),
+            relaxed: false,
+            expires_at: 0,
+            if_absent: true,
+        }
+        .encode(),
+    );
+    assert_eq!(roundtrip(&mut s, &insert_req).status, Status::Ok);
+    assert_eq!(roundtrip(&mut s, &insert_req).status, Status::Conflict);
+
+    // UpdateOne with return_after=true returns post-update document atomically.
+    let dec = roundtrip(
+        &mut s,
+        &RequestEnvelope::new(
+            Command::Update,
+            wire::UpdatePayload {
+                collection: "users".into(),
+                filter: br#"{"_id":"u1","credits":{"$gte":1}}"#.to_vec(),
+                update: br#"{"$inc":{"credits":-1}}"#.to_vec(),
+                multi: false,
+                relaxed: false,
+                upsert: false,
+                return_after: true,
+            }
+            .encode(),
+        ),
+    );
+    assert_eq!(dec.status, Status::Ok);
+    let body: serde_json::Value = serde_json::from_slice(&dec.payload).unwrap();
+    assert_eq!(body["matched"], 1);
+    assert_eq!(body["modified"], 1);
+    assert_eq!(body["document"]["_id"], "u1");
+    assert_eq!(body["document"]["credits"], 4);
+
+    // Non-matching UpdateOne with return_after=true omits "document".
+    let miss = roundtrip(
+        &mut s,
+        &RequestEnvelope::new(
+            Command::Update,
+            wire::UpdatePayload {
+                collection: "users".into(),
+                filter: br#"{"_id":"u1","credits":{"$gte":100}}"#.to_vec(),
+                update: br#"{"$inc":{"credits":-1}}"#.to_vec(),
+                multi: false,
+                relaxed: false,
+                upsert: false,
+                return_after: true,
+            }
+            .encode(),
+        ),
+    );
+    assert_eq!(miss.status, Status::Ok);
+    let miss_body: serde_json::Value = serde_json::from_slice(&miss.payload).unwrap();
+    assert_eq!(miss_body["matched"], 0);
+    assert!(miss_body.get("document").is_none());
+
+    // Upsert with return_after=true returns inserted document.
+    let ups = roundtrip(
+        &mut s,
+        &RequestEnvelope::new(
+            Command::Update,
+            wire::UpdatePayload {
+                collection: "users".into(),
+                filter: br#"{"_id":"u2"}"#.to_vec(),
+                update: br#"{"$set":{"credits":10}}"#.to_vec(),
+                multi: false,
+                relaxed: false,
+                upsert: true,
+                return_after: true,
+            }
+            .encode(),
+        ),
+    );
+    assert_eq!(ups.status, Status::Ok);
+    let ups_body: serde_json::Value = serde_json::from_slice(&ups.payload).unwrap();
+    assert_eq!(ups_body["upserted_id"], "u2");
+    assert_eq!(ups_body["document"]["_id"], "u2");
+    assert_eq!(ups_body["document"]["credits"], 10);
 
     *shutdown.lock().unwrap() = true;
     handle.join().unwrap();

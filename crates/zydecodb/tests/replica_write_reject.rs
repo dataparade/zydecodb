@@ -83,6 +83,7 @@ fn forbidden_on_replica() -> Vec<(Command, Vec<u8>)> {
                 body: br#"{}"#.to_vec(),
                 relaxed: false,
                 expires_at: 0,
+                if_absent: false,
             }
             .encode(),
         ),
@@ -103,6 +104,7 @@ fn forbidden_on_replica() -> Vec<(Command, Vec<u8>)> {
                 multi: false,
                 relaxed: false,
                 upsert: false,
+                return_after: false,
             }
             .encode(),
         ),
@@ -148,6 +150,7 @@ fn forbidden_on_replica() -> Vec<(Command, Vec<u8>)> {
                 unique: false,
                 expire_after_seconds: 0,
                 directions: vec![true],
+                partial_filter: Vec::new(),
             }
             .encode(),
         ),

@@ -107,11 +107,13 @@ function encodeRequest(v: ReqVector): Buffer {
         optBytes(s(i, "body_json")),
         b(i, "relaxed"),
         (i["expires_at"] as number | undefined) ?? 0,
+        Boolean(i["if_absent"]),
       );
     case "DocDel":
       return encodeDocDel(s(i, "collection"), Buffer.from(s(i, "doc_id"), "utf8"));
     case "IndexDef": {
       const dirs = i["directions"];
+      const pf = i["partial_filter_json"] as string | undefined;
       return encodeIndexDef(
         s(i, "collection"),
         s(i, "index_name"),
@@ -119,6 +121,7 @@ function encodeRequest(v: ReqVector): Buffer {
         b(i, "unique"),
         (i["expire_after_seconds"] as number | undefined) ?? 0,
         Array.isArray(dirs) ? (dirs as boolean[]) : undefined,
+        pf ? Buffer.from(pf, "utf8") : undefined,
       );
     }
     case "QueryById":
@@ -187,6 +190,7 @@ function encodeRequest(v: ReqVector): Buffer {
         b(i, "multi"),
         b(i, "relaxed"),
         Boolean(i["upsert"]),
+        Boolean(i["return_after"]),
       );
     case "Delete":
       return encodeDelete(s(i, "collection"), optBytes(s(i, "filter_json")), b(i, "multi"), b(i, "relaxed"));

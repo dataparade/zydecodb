@@ -397,6 +397,7 @@ fn prefix_acl_applies_to_document_collections() {
         unique: false,
         expire_after_seconds: 0,
         directions: vec![true],
+        partial_filter: Vec::new(),
     };
     write_request(
         &mut stream,
@@ -410,6 +411,7 @@ fn prefix_acl_applies_to_document_collections() {
         body: br#"{"n":1}"#.to_vec(),
         relaxed: false,
         expires_at: 0,
+        if_absent: false,
     };
     write_request(
         &mut stream,
@@ -423,6 +425,7 @@ fn prefix_acl_applies_to_document_collections() {
         body: br#"{"n":1}"#.to_vec(),
         relaxed: false,
         expires_at: 0,
+        if_absent: false,
     };
     write_request(
         &mut stream,

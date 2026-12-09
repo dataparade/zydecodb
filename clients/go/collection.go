@@ -40,8 +40,18 @@ func (c *Collection) CreateIndex(ctx context.Context, fields []string, unique bo
 	return c.CreateIndexFields(ctx, specs, unique, expireAfterSeconds)
 }
 
-// CreateIndexFields creates an index with per-field directions.
-func (c *Collection) CreateIndexFields(ctx context.Context, fields []IndexField, unique bool, expireAfterSeconds uint64) (bool, error) {
+// CreateIndexOptions configures optional index properties.
+type CreateIndexOptions struct {
+	Name               string
+	Unique             bool
+	Sparse             bool     // compiles to {"$ne": null} on every indexed field
+	PartialFilter      Document // top-level scalar equality / {"$ne": null} conditions
+	ExpireAfterSeconds uint64
+}
+
+// CreateIndexWithOptions creates a secondary index with per-field directions,
+// optional uniqueness, sparse/partial filter, and TTL.
+func (c *Collection) CreateIndexWithOptions(ctx context.Context, fields []IndexField, opts CreateIndexOptions) (bool, error) {
 	paths := make([]string, len(fields))
 	dirs := make([]bool, len(fields))
 	parts := make([]string, len(fields))
@@ -50,8 +60,36 @@ func (c *Collection) CreateIndexFields(ctx context.Context, fields []IndexField,
 		dirs[i] = f.Ascending
 		parts[i] = strings.ReplaceAll(f.Path, ".", "_")
 	}
-	name := "by_" + strings.Join(parts, "_")
-	return c.client.DefineIndexDirected(ctx, c.name, name, paths, dirs, unique, true, expireAfterSeconds)
+	name := opts.Name
+	if name == "" {
+		name = "by_" + strings.Join(parts, "_")
+	}
+	var partialBytes []byte
+	if opts.Sparse || len(opts.PartialFilter) > 0 {
+		pf := make(Document, len(opts.PartialFilter)+len(fields))
+		if opts.Sparse {
+			for _, f := range fields {
+				pf[f.Path] = Document{"$ne": nil}
+			}
+		}
+		for k, v := range opts.PartialFilter {
+			pf[k] = v
+		}
+		b, err := json.Marshal(pf)
+		if err != nil {
+			return false, fmt.Errorf("zydecodb: marshal partial filter: %w", err)
+		}
+		partialBytes = b
+	}
+	return c.client.DefineIndexFull(ctx, c.name, name, paths, dirs, opts.Unique, true, opts.ExpireAfterSeconds, partialBytes)
+}
+
+// CreateIndexFields creates an index with per-field directions.
+func (c *Collection) CreateIndexFields(ctx context.Context, fields []IndexField, unique bool, expireAfterSeconds uint64) (bool, error) {
+	return c.CreateIndexWithOptions(ctx, fields, CreateIndexOptions{
+		Unique:             unique,
+		ExpireAfterSeconds: expireAfterSeconds,
+	})
 }
 
 // InsertOne inserts a document, generating "_id" if absent, and returns the id.
@@ -132,14 +170,68 @@ func (c *Collection) UpdateByIDIfMatch(ctx context.Context, docID string, update
 	return c.client.UpdateDocumentIfMatch(ctx, c.name, docID, ub, relaxed, ifMatch)
 }
 
-// UpdateResult summarizes an update operation.
-type UpdateResult struct {
-	Matched    int64  `json:"matched"`
-	Modified   int64  `json:"modified"`
-	UpsertedID string `json:"upserted_id,omitempty"`
+// InsertOneIfAbsent inserts doc at docID only if it does not already exist;
+// returns Conflict otherwise. Accepts any JSON-marshalable struct or map.
+func (c *Collection) InsertOneIfAbsent(ctx context.Context, docID string, doc any, relaxed bool, expiresAt uint64) (uint64, error) {
+	body, err := marshalWithID(doc, docID)
+	if err != nil {
+		return 0, err
+	}
+	return c.client.PutDocumentIfAbsent(ctx, c.name, docID, body, relaxed, expiresAt)
 }
 
-func (c *Collection) update(ctx context.Context, filter, update Document, multi, relaxed, upsert bool) (UpdateResult, error) {
+// InsertStruct marshals a typed Go struct (or map) via encoding/json, injects
+// a generated "_id" if missing, and inserts it with if_absent semantics.
+func (c *Collection) InsertStruct(ctx context.Context, v any, relaxed bool, expiresAt uint64) (string, error) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return "", fmt.Errorf("zydecodb: marshal document: %w", err)
+	}
+	var m Document
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return "", fmt.Errorf("zydecodb: document must marshal to a JSON object: %w", err)
+	}
+	id, _ := m["_id"].(string)
+	if id == "" {
+		id = GenerateID()
+		m["_id"] = id
+	}
+	body, err := json.Marshal(m)
+	if err != nil {
+		return "", fmt.Errorf("zydecodb: marshal document: %w", err)
+	}
+	if _, err := c.client.PutDocumentIfAbsent(ctx, c.name, id, body, relaxed, expiresAt); err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
+func marshalWithID(doc any, docID string) ([]byte, error) {
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		return nil, fmt.Errorf("zydecodb: marshal document: %w", err)
+	}
+	var m Document
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, fmt.Errorf("zydecodb: document must marshal to a JSON object: %w", err)
+	}
+	m["_id"] = docID
+	body, err := json.Marshal(m)
+	if err != nil {
+		return nil, fmt.Errorf("zydecodb: marshal document: %w", err)
+	}
+	return body, nil
+}
+
+// UpdateResult summarizes an update operation.
+type UpdateResult struct {
+	Matched    int64    `json:"matched"`
+	Modified   int64    `json:"modified"`
+	UpsertedID string   `json:"upserted_id,omitempty"`
+	Document   Document `json:"document,omitempty"`
+}
+
+func (c *Collection) update(ctx context.Context, filter, update Document, multi, relaxed, upsert, returnAfter bool) (UpdateResult, error) {
 	var res UpdateResult
 	fb, err := marshalFilter(filter)
 	if err != nil {
@@ -149,7 +241,7 @@ func (c *Collection) update(ctx context.Context, filter, update Document, multi,
 	if err != nil {
 		return res, fmt.Errorf("zydecodb: marshal update: %w", err)
 	}
-	body, err := c.client.Update(ctx, c.name, fb, ub, multi, relaxed, upsert)
+	body, err := c.client.UpdateWithOptions(ctx, c.name, fb, ub, multi, relaxed, upsert, returnAfter)
 	if err != nil {
 		return res, err
 	}
@@ -161,12 +253,18 @@ func (c *Collection) update(ctx context.Context, filter, update Document, multi,
 
 // UpdateOne applies update to the first matching document.
 func (c *Collection) UpdateOne(ctx context.Context, filter, update Document, relaxed, upsert bool) (UpdateResult, error) {
-	return c.update(ctx, filter, update, false, relaxed, upsert)
+	return c.update(ctx, filter, update, false, relaxed, upsert, false)
+}
+
+// UpdateOneReturnAfter applies update to the first matching document and
+// returns the post-update document in UpdateResult.Document.
+func (c *Collection) UpdateOneReturnAfter(ctx context.Context, filter, update Document, relaxed, upsert bool) (UpdateResult, error) {
+	return c.update(ctx, filter, update, false, relaxed, upsert, true)
 }
 
 // UpdateMany applies update to all matching documents.
 func (c *Collection) UpdateMany(ctx context.Context, filter, update Document, relaxed, upsert bool) (UpdateResult, error) {
-	return c.update(ctx, filter, update, true, relaxed, upsert)
+	return c.update(ctx, filter, update, true, relaxed, upsert, false)
 }
 
 // DeleteOne deletes the first matching document and returns the deleted count.
@@ -264,6 +362,55 @@ func (c *Collection) Get(ctx context.Context, docID string) (Document, error) {
 		return nil, fmt.Errorf("zydecodb: decode document: %w", err)
 	}
 	return doc, nil
+}
+
+// GetInto fetches one document by id and unmarshals it into dst (pointer to a
+// Go struct or map using standard encoding/json tags). Returns (false, nil) if absent.
+func (c *Collection) GetInto(ctx context.Context, docID string, dst any) (bool, error) {
+	body, err := c.client.GetDocument(ctx, c.name, docID)
+	if err != nil || body == nil {
+		return false, err
+	}
+	if err := json.Unmarshal(body, dst); err != nil {
+		return false, fmt.Errorf("zydecodb: decode document: %w", err)
+	}
+	return true, nil
+}
+
+// FindOneInto finds the first matching document and unmarshals it into dst.
+// Returns (false, nil) if no document matches.
+func (c *Collection) FindOneInto(ctx context.Context, filter Document, opts QueryOptions, dst any) (bool, error) {
+	fb, err := marshalFilter(filter)
+	if err != nil {
+		return false, err
+	}
+	proj, err := opts.projection()
+	if err != nil {
+		return false, err
+	}
+	bodies, err := c.client.Find(ctx, c.name, fb, FindOptions{
+		Sort:       opts.Sort,
+		Projection: proj,
+		Skip:       opts.Skip,
+		Limit:      1,
+		PageSize:   1,
+	})
+	if err != nil || len(bodies) == 0 {
+		return false, err
+	}
+	if err := json.Unmarshal(bodies[0], dst); err != nil {
+		return false, fmt.Errorf("zydecodb: decode document: %w", err)
+	}
+	return true, nil
+}
+
+// Decode unmarshals a raw JSON document (such as from Tx.GetDocumentWithRevision)
+// into dst using standard encoding/json tags.
+func Decode(raw json.RawMessage, dst any) error {
+	if err := json.Unmarshal(raw, dst); err != nil {
+		return fmt.Errorf("zydecodb: decode document: %w", err)
+	}
+	return nil
 }
 
 // VersionedDocument is a document plus its opaque revision for optimistic concurrency.
