@@ -120,6 +120,7 @@ fn payload_vectors() -> Vec<Value> {
         body: br#"{"age":30}"#.to_vec(),
         relaxed: false,
         expires_at: 0,
+        if_absent: false,
     };
     v.push(req(
         "doc_put_basic",
@@ -142,11 +143,27 @@ fn payload_vectors() -> Vec<Value> {
         body: br#"{"age":40}"#.to_vec(),
         relaxed: false,
         expires_at: 1700000000000,
+        if_absent: false,
     };
     v.push(req(
         "doc_put_expires",
         "DocPut",
         json!({"collection":"users","doc_id":"u2","body_json":"{\"age\":40}","relaxed":false,"expires_at":1700000000000u64}),
+        Command::DocPut,
+        p.encode(),
+    ));
+    let p = DocPutPayload {
+        collection: "users".into(),
+        doc_id: b"u3".to_vec(),
+        body: br#"{"age":50}"#.to_vec(),
+        relaxed: false,
+        expires_at: 0,
+        if_absent: true,
+    };
+    v.push(req(
+        "doc_put_if_absent",
+        "DocPut",
+        json!({"collection":"users","doc_id":"u3","body_json":"{\"age\":50}","relaxed":false,"if_absent":true}),
         Command::DocPut,
         p.encode(),
     ));
@@ -172,6 +189,7 @@ fn payload_vectors() -> Vec<Value> {
         unique: false,
         expire_after_seconds: 0,
         directions: vec![true],
+        partial_filter: Vec::new(),
     };
     v.push(req(
         "index_def_single",
@@ -187,6 +205,7 @@ fn payload_vectors() -> Vec<Value> {
         unique: true,
         expire_after_seconds: 0,
         directions: vec![true, true],
+        partial_filter: Vec::new(),
     };
     v.push(req(
         "index_def_unique_multi",
@@ -202,6 +221,7 @@ fn payload_vectors() -> Vec<Value> {
         unique: false,
         expire_after_seconds: 3600,
         directions: vec![true],
+        partial_filter: Vec::new(),
     };
     v.push(req(
         "index_def_ttl",
@@ -217,11 +237,28 @@ fn payload_vectors() -> Vec<Value> {
         unique: false,
         expire_after_seconds: 0,
         directions: vec![true, false],
+        partial_filter: Vec::new(),
     };
     v.push(req(
         "index_def_directional",
         "IndexDef",
         json!({"collection":"events","index_name":"by_owner_ts","fields":["ownerId","updatedAt"],"unique":false,"directions":[true,false]}),
+        Command::IndexDef,
+        p.encode(),
+    ));
+    let p = IndexDefPayload {
+        collection: "analyses".into(),
+        index_name: "uniq_pending".into(),
+        fields: vec!["track_id".into()],
+        unique: true,
+        expire_after_seconds: 0,
+        directions: vec![true],
+        partial_filter: br#"{"status":"pending"}"#.to_vec(),
+    };
+    v.push(req(
+        "index_def_partial",
+        "IndexDef",
+        json!({"collection":"analyses","index_name":"uniq_pending","fields":["track_id"],"unique":true,"partial_filter_json":"{\"status\":\"pending\"}"}),
         Command::IndexDef,
         p.encode(),
     ));
@@ -359,6 +396,7 @@ fn payload_vectors() -> Vec<Value> {
         multi: true,
         relaxed: true,
         upsert: false,
+        return_after: false,
     };
     v.push(req(
         "update_multi_relaxed",
@@ -377,6 +415,7 @@ fn payload_vectors() -> Vec<Value> {
         multi: false,
         relaxed: false,
         upsert: false,
+        return_after: false,
     };
     v.push(req(
         "update_one_durable",
@@ -395,6 +434,7 @@ fn payload_vectors() -> Vec<Value> {
         multi: false,
         relaxed: false,
         upsert: true,
+        return_after: false,
     };
     v.push(req(
         "update_upsert",
@@ -403,6 +443,26 @@ fn payload_vectors() -> Vec<Value> {
             "collection":"users","filter_json":"{\"email\":\"a@b.c\"}",
             "update_json":"{\"$set\":{\"email\":\"a@b.c\",\"n\":1}}",
             "multi":false,"relaxed":false,"upsert":true
+        }),
+        Command::Update,
+        p.encode(),
+    ));
+    let p = UpdatePayload {
+        collection: "users".into(),
+        filter: br#"{"_id":"u1","credits":{"$gte":1}}"#.to_vec(),
+        update: br#"{"$inc":{"credits":-1}}"#.to_vec(),
+        multi: false,
+        relaxed: false,
+        upsert: false,
+        return_after: true,
+    };
+    v.push(req(
+        "update_return_after",
+        "Update",
+        json!({
+            "collection":"users","filter_json":"{\"_id\":\"u1\",\"credits\":{\"$gte\":1}}",
+            "update_json":"{\"$inc\":{\"credits\":-1}}",
+            "multi":false,"relaxed":false,"upsert":false,"return_after":true
         }),
         Command::Update,
         p.encode(),

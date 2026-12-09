@@ -112,6 +112,23 @@ class Transaction:
             "DocPut",
         )
 
+    def insert_document(
+        self, collection: str, doc_id: str, doc: Any, *, expires_at: int = 0
+    ) -> None:
+        """Stage an insert-only (put-if-absent) document write; raises ConflictError if present."""
+        self._request(
+            proto.CMD_DOC_PUT,
+            proto.encode_doc_put(
+                collection,
+                doc_id,
+                doc,
+                relaxed=False,
+                expires_at=expires_at,
+                if_absent=True,
+            ),
+            "DocPut",
+        )
+
     def put_document_if_match(
         self,
         collection: str,

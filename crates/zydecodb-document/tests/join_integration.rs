@@ -1853,3 +1853,144 @@ proptest! {
         prop_assert_eq!(rows_by_id(&hash), rows_by_id(&expected), "hash mismatch");
     }
 }
+
+#[test]
+fn lookup_projection_sort_limit_on_inlj_and_hash_keeps_memory_bounded() {
+    for indexed in [true, false] {
+        let dir = TempDir::new().unwrap();
+        let mut engine = open(&dir);
+        let mut catalog = Catalog::default();
+        catalog.ensure_collection(PREFIX, "tracks");
+        catalog.ensure_collection(PREFIX, "analyses");
+        if indexed {
+            catalog
+                .add_index(
+                    PREFIX,
+                    "analyses",
+                    "by_track",
+                    vec!["track_id".into()],
+                    false,
+                    None,
+                )
+                .unwrap();
+        }
+        catalog.persist(&mut engine).unwrap();
+
+        put(&mut engine, &mut catalog, "tracks", "t1", json!({"title": "Song A"}));
+        put(&mut engine, &mut catalog, "tracks", "t2", json!({"title": "Song B"}));
+
+        let big_blob = "x".repeat(50_000);
+        // 3 analyses for t1: one failed (filtered out), two complete (older + newer)
+        put(
+            &mut engine,
+            &mut catalog,
+            "analyses",
+            "a1",
+            json!({"track_id": "t1", "status": "complete", "created_at": 100, "bpm": 120, "raw_json": big_blob}),
+        );
+        put(
+            &mut engine,
+            &mut catalog,
+            "analyses",
+            "a2",
+            json!({"track_id": "t1", "status": "complete", "created_at": 200, "bpm": 128, "raw_json": big_blob}),
+        );
+        put(
+            &mut engine,
+            &mut catalog,
+            "analyses",
+            "a3",
+            json!({"track_id": "t1", "status": "failed", "created_at": 300, "bpm": 999, "raw_json": big_blob}),
+        );
+        // 1 analysis for t2
+        put(
+            &mut engine,
+            &mut catalog,
+            "analyses",
+            "a4",
+            json!({"track_id": "t2", "status": "complete", "created_at": 50, "bpm": 90, "raw_json": big_blob}),
+        );
+
+        // Tight memory and hash limits (< 50KB) that would fail if `raw_json` were retained.
+        let limits = AggregationLimits {
+            max_hash_bytes: 16 * 1024,
+            max_memory_bytes: 16 * 1024,
+            ..AggregationLimits::default()
+        };
+
+        let pipe = pipeline(json!([
+            {"$lookup": {
+                "from": "analyses",
+                "localField": "_id",
+                "foreignField": "track_id",
+                "as": "latest",
+                "filter": {"status": "complete"},
+                "projection": {"bpm": 1, "_id": 0},
+                "sort": {"created_at": -1},
+                "limit": 1,
+            }}
+        ]));
+
+        let snap = engine.snapshot_owned();
+        let outer = catalog.collection(PREFIX, "tracks").unwrap();
+        let inner = catalog.collection(PREFIX, "analyses").unwrap();
+        let join = execute_lookup(
+            &snap,
+            PREFIX,
+            outer,
+            inner,
+            &pipe.filter,
+            pipe.lookup.as_ref().unwrap(),
+            &pipe.post_filter,
+            limits,
+        )
+        .unwrap();
+        assert_eq!(
+            join.strategy,
+            if indexed {
+                JoinStrategy::Inlj
+            } else {
+                JoinStrategy::Hash
+            }
+        );
+
+        let by_id: BTreeMap<String, Value> = join
+            .docs
+            .into_iter()
+            .map(|d| (d["_id"].as_str().unwrap().to_string(), d))
+            .collect();
+        assert_eq!(by_id["t1"]["latest"], json!([{"bpm": 128}]));
+        assert_eq!(by_id["t2"]["latest"], json!([{"bpm": 90}]));
+    }
+}
+
+#[test]
+fn lookup_limit_exceeding_max_matches_per_outer_is_rejected() {
+    let (_dir, engine, catalog) = seed();
+    let pipe = pipeline(json!([
+        {"$lookup": {
+            "from": "orders",
+            "localField": "_id",
+            "foreignField": "user_id",
+            "as": "orders",
+            "limit": 5,
+        }}
+    ]));
+    let limits = AggregationLimits {
+        max_matches_per_outer: 2,
+        ..AggregationLimits::default()
+    };
+    let err = execute_aggregation(
+        &engine.snapshot_owned(),
+        &catalog,
+        PREFIX,
+        "users",
+        &pipe,
+        limits,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("max_matches_per_outer"),
+        "got: {err}"
+    );
+}

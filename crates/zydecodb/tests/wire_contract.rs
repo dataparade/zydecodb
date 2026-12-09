@@ -70,6 +70,7 @@ fn unused_doc_put_flag_bit_returns_protocol_error() {
         body: br#"{}"#.to_vec(),
         relaxed: false,
         expires_at: 0,
+        if_absent: false,
     }
     .encode();
     *payload.last_mut().unwrap() |= 0x80;

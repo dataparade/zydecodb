@@ -75,6 +75,7 @@ fn define_index_directed(
         unique: false,
         expire_after_seconds,
         directions: directions.to_vec(),
+        partial_filter: Vec::new(),
     };
     let resp = roundtrip(s, &RequestEnvelope::new(Command::IndexDef, p.encode()));
     assert_eq!(resp.status, Status::Ok, "IndexDef failed");
@@ -97,6 +98,7 @@ fn doc_put_expires(
         body: body.as_bytes().to_vec(),
         relaxed: false,
         expires_at,
+        if_absent: false,
     };
     let resp = roundtrip(s, &RequestEnvelope::new(Command::DocPut, p.encode()));
     assert_eq!(resp.status, Status::Ok, "DocPut failed");
@@ -149,6 +151,7 @@ fn update_opts(
         multi,
         relaxed: false,
         upsert,
+        return_after: false,
     };
     let resp = roundtrip(s, &RequestEnvelope::new(Command::Update, p.encode()));
     assert_eq!(resp.status, Status::Ok, "Update failed: {:?}", resp);
@@ -1039,6 +1042,7 @@ fn filtered_positional_set_over_wire() {
                 multi: false,
                 relaxed: false,
                 upsert: false,
+                return_after: false,
             }
             .encode(),
         ),
@@ -1129,6 +1133,342 @@ fn directional_index_streams_desc_sort_over_wire() {
         .map(|r| String::from_utf8(r.doc_id.clone()).unwrap())
         .collect();
     assert_eq!(ids, vec!["b", "c", "a"]);
+
+    *shutdown.lock().unwrap() = true;
+    handle.join().unwrap();
+}
+
+#[test]
+fn add_to_set_and_pull_over_wire_and_in_transaction() {
+    let (addr, shutdown, handle) = spawn_ephemeral_server();
+    let mut s = connect(addr);
+
+    doc_put(
+        &mut s,
+        "conversations",
+        b"c1",
+        r#"{"title":"mix","track_ids":["t1"]}"#,
+    );
+
+    // 1. UpdateOne with $addToSet (duplicate + new).
+    let upd_dup = roundtrip(
+        &mut s,
+        &RequestEnvelope::new(
+            Command::Update,
+            wire::UpdatePayload {
+                collection: "conversations".into(),
+                filter: br#"{"_id":"c1"}"#.to_vec(),
+                update: br#"{"$addToSet":{"track_ids":"t1"}}"#.to_vec(),
+                multi: false,
+                relaxed: false,
+                upsert: false,
+                return_after: false,
+            }
+            .encode(),
+        ),
+    );
+    assert_eq!(upd_dup.status, Status::Ok);
+
+    let upd_new = roundtrip(
+        &mut s,
+        &RequestEnvelope::new(
+            Command::Update,
+            wire::UpdatePayload {
+                collection: "conversations".into(),
+                filter: br#"{"_id":"c1"}"#.to_vec(),
+                update: br#"{"$addToSet":{"track_ids":"t2"}}"#.to_vec(),
+                multi: false,
+                relaxed: false,
+                upsert: false,
+                return_after: false,
+            }
+            .encode(),
+        ),
+    );
+    assert_eq!(upd_new.status, Status::Ok);
+
+    let docs = find(&mut s, "conversations", r#"{"_id":"c1"}"#);
+    assert_eq!(docs[0]["track_ids"], serde_json::json!(["t1", "t2"]));
+
+    // 2. DocUpdateIfMatch with $pull standalone.
+    let get = roundtrip(
+        &mut s,
+        &RequestEnvelope::new(
+            Command::DocGetRev,
+            wire::encode_doc_get_rev("conversations", b"c1"),
+        ),
+    );
+    assert_eq!(get.status, Status::Ok);
+    let (_body, rev) = wire::decode_doc_get_rev_response(&get.payload).unwrap();
+
+    let pull = roundtrip(
+        &mut s,
+        &RequestEnvelope::new(
+            Command::DocUpdateIfMatch,
+            wire::DocUpdateIfMatchPayload {
+                collection: "conversations".into(),
+                doc_id: b"c1".to_vec(),
+                update: br#"{"$pull":{"track_ids":"t1"}}"#.to_vec(),
+                relaxed: false,
+                if_match: rev,
+            }
+            .encode(),
+        ),
+    );
+    assert_eq!(pull.status, Status::Ok);
+    let docs = find(&mut s, "conversations", r#"{"_id":"c1"}"#);
+    assert_eq!(docs[0]["track_ids"], serde_json::json!(["t2"]));
+
+    // 3. Inside a transaction: DocGetRev -> DocUpdateIfMatch ($addToSet + $pull) -> Commit.
+    let begin = roundtrip(&mut s, &RequestEnvelope::new(Command::Begin, vec![]));
+    assert_eq!(begin.status, Status::Ok);
+
+    let tx_get = roundtrip(
+        &mut s,
+        &RequestEnvelope::new(
+            Command::DocGetRev,
+            wire::encode_doc_get_rev("conversations", b"c1"),
+        ),
+    );
+    assert_eq!(tx_get.status, Status::Ok);
+    let (_body, tx_rev) = wire::decode_doc_get_rev_response(&tx_get.payload).unwrap();
+
+    let tx_add = roundtrip(
+        &mut s,
+        &RequestEnvelope::new(
+            Command::DocUpdateIfMatch,
+            wire::DocUpdateIfMatchPayload {
+                collection: "conversations".into(),
+                doc_id: b"c1".to_vec(),
+                update: br#"{"$addToSet":{"track_ids":"t3"},"$pull":{"track_ids":"t2"}}"#.to_vec(),
+                relaxed: false,
+                if_match: tx_rev,
+            }
+            .encode(),
+        ),
+    );
+    assert_eq!(tx_add.status, Status::Ok);
+
+    let commit = roundtrip(&mut s, &RequestEnvelope::new(Command::Commit, vec![]));
+    assert_eq!(commit.status, Status::Ok);
+
+    let docs = find(&mut s, "conversations", r#"{"_id":"c1"}"#);
+    assert_eq!(docs[0]["track_ids"], serde_json::json!(["t3"]));
+
+    *shutdown.lock().unwrap() = true;
+    handle.join().unwrap();
+}
+
+#[test]
+fn aggregate_min_max_avg_over_wire() {
+    let (addr, shutdown, handle) = spawn_ephemeral_server();
+    let mut s = connect(addr);
+
+    for (id, body) in [
+        ("a1", r#"{"user":"u1","cv_score":80,"created_at":"2026-12-01"}"#),
+        ("a2", r#"{"user":"u1","cv_score":90,"created_at":"2026-12-08"}"#),
+        ("a3", r#"{"user":"u2","cv_score":null,"created_at":"2026-12-05"}"#),
+    ] {
+        doc_put(&mut s, "analyses", id.as_bytes(), body);
+    }
+
+    let rows = aggregate(
+        &mut s,
+        "analyses",
+        r#"[{"$group":{"_id":"$user","min_score":{"$min":"$cv_score"},"max_score":{"$max":"$cv_score"},"avg_score":{"$avg":"$cv_score"},"latest":{"$max":"$created_at"}}}]"#,
+    );
+    assert_eq!(
+        rows,
+        vec![
+            serde_json::json!({
+                "_id": "u1",
+                "min_score": 80,
+                "max_score": 90,
+                "avg_score": 85.0,
+                "latest": "2026-12-08"
+            }),
+            serde_json::json!({
+                "_id": "u2",
+                "min_score": null,
+                "max_score": null,
+                "avg_score": null,
+                "latest": "2026-12-05"
+            })
+        ]
+    );
+
+    *shutdown.lock().unwrap() = true;
+    handle.join().unwrap();
+}
+
+#[test]
+fn update_one_return_after_and_doc_put_if_absent_over_wire() {
+    let (addr, shutdown, handle) = spawn_ephemeral_server();
+    let mut s = connect(addr);
+
+    // Standalone DocPut with if_absent=true inserts once, conflicts on second attempt.
+    let insert_req = RequestEnvelope::new(
+        Command::DocPut,
+        wire::DocPutPayload {
+            collection: "users".into(),
+            doc_id: b"u1".to_vec(),
+            body: br#"{"credits":5}"#.to_vec(),
+            relaxed: false,
+            expires_at: 0,
+            if_absent: true,
+        }
+        .encode(),
+    );
+    assert_eq!(roundtrip(&mut s, &insert_req).status, Status::Ok);
+    assert_eq!(roundtrip(&mut s, &insert_req).status, Status::Conflict);
+
+    // UpdateOne with return_after=true returns post-update document atomically.
+    let dec = roundtrip(
+        &mut s,
+        &RequestEnvelope::new(
+            Command::Update,
+            wire::UpdatePayload {
+                collection: "users".into(),
+                filter: br#"{"_id":"u1","credits":{"$gte":1}}"#.to_vec(),
+                update: br#"{"$inc":{"credits":-1}}"#.to_vec(),
+                multi: false,
+                relaxed: false,
+                upsert: false,
+                return_after: true,
+            }
+            .encode(),
+        ),
+    );
+    assert_eq!(dec.status, Status::Ok);
+    let body: serde_json::Value = serde_json::from_slice(&dec.payload).unwrap();
+    assert_eq!(body["matched"], 1);
+    assert_eq!(body["modified"], 1);
+    assert_eq!(body["document"]["_id"], "u1");
+    assert_eq!(body["document"]["credits"], 4);
+
+    // Non-matching UpdateOne with return_after=true omits "document".
+    let miss = roundtrip(
+        &mut s,
+        &RequestEnvelope::new(
+            Command::Update,
+            wire::UpdatePayload {
+                collection: "users".into(),
+                filter: br#"{"_id":"u1","credits":{"$gte":100}}"#.to_vec(),
+                update: br#"{"$inc":{"credits":-1}}"#.to_vec(),
+                multi: false,
+                relaxed: false,
+                upsert: false,
+                return_after: true,
+            }
+            .encode(),
+        ),
+    );
+    assert_eq!(miss.status, Status::Ok);
+    let miss_body: serde_json::Value = serde_json::from_slice(&miss.payload).unwrap();
+    assert_eq!(miss_body["matched"], 0);
+    assert!(miss_body.get("document").is_none());
+
+    // Upsert with return_after=true returns inserted document.
+    let ups = roundtrip(
+        &mut s,
+        &RequestEnvelope::new(
+            Command::Update,
+            wire::UpdatePayload {
+                collection: "users".into(),
+                filter: br#"{"_id":"u2"}"#.to_vec(),
+                update: br#"{"$set":{"credits":10}}"#.to_vec(),
+                multi: false,
+                relaxed: false,
+                upsert: true,
+                return_after: true,
+            }
+            .encode(),
+        ),
+    );
+    assert_eq!(ups.status, Status::Ok);
+    let ups_body: serde_json::Value = serde_json::from_slice(&ups.payload).unwrap();
+    assert_eq!(ups_body["upserted_id"], "u2");
+    assert_eq!(ups_body["document"]["_id"], "u2");
+    assert_eq!(ups_body["document"]["credits"], 10);
+
+    *shutdown.lock().unwrap() = true;
+    handle.join().unwrap();
+}
+
+#[test]
+fn cross_feature_v15_integration() {
+    let (addr, shutdown, handle) = spawn_ephemeral_server();
+    let mut s = connect(addr);
+
+    // 1. $addToSet + $pull combined with ReturnDocument: After on UpdateOne.
+    doc_put(&mut s, "lists", b"l1", r#"{"tags":["a","b"]}"#);
+    let add_res = roundtrip(
+        &mut s,
+        &RequestEnvelope::new(
+            Command::Update,
+            wire::UpdatePayload {
+                collection: "lists".into(),
+                filter: br#"{"_id":"l1"}"#.to_vec(),
+                update: br#"{"$addToSet":{"tags":"c"},"$pull":{"tags":"a"}}"#.to_vec(),
+                multi: false,
+                relaxed: false,
+                upsert: false,
+                return_after: true,
+            }
+            .encode(),
+        ),
+    );
+    assert_eq!(add_res.status, Status::Ok);
+    let add_body: serde_json::Value = serde_json::from_slice(&add_res.payload).unwrap();
+    assert_eq!(add_body["document"]["tags"], serde_json::json!(["b", "c"]));
+
+    // 2. Partial unique index on inner collection + $lookup must NOT silently drop non-matching inner rows.
+    doc_put(&mut s, "tracks", b"t1", r#"{"title":"Song"}"#);
+    let idx_req = RequestEnvelope::new(
+        Command::IndexDef,
+        wire::IndexDefPayload {
+            collection: "jobs".into(),
+            index_name: "uniq_pending_track".into(),
+            fields: vec!["track_id".into()],
+            unique: true,
+            expire_after_seconds: 0,
+            directions: vec![true],
+            partial_filter: br#"{"status":"pending"}"#.to_vec(),
+        }
+        .encode(),
+    );
+    assert_eq!(roundtrip(&mut s, &idx_req).status, Status::Ok);
+    doc_put(&mut s, "jobs", b"j1", r#"{"track_id":"t1","status":"complete","score":80}"#);
+    doc_put(&mut s, "jobs", b"j2", r#"{"track_id":"t1","status":"complete","score":95}"#);
+    doc_put(&mut s, "jobs", b"j3", r#"{"track_id":"t1","status":"pending","score":10}"#);
+
+    let joined = aggregate(
+        &mut s,
+        "tracks",
+        r#"[{"$lookup":{"from":"jobs","localField":"_id","foreignField":"track_id","as":"jobs","sort":{"score":-1},"limit":2}}]"#,
+    );
+    assert_eq!(joined.len(), 1);
+    let jobs = joined[0]["jobs"].as_array().unwrap();
+    // Must see the complete jobs (score 95 and 80), proving the partial index did not hide them.
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[0]["score"], 95);
+    assert_eq!(jobs[1]["score"], 80);
+
+    // 3. $min / $max / $avg combined with $sort + $limit.
+    let stats = aggregate(
+        &mut s,
+        "jobs",
+        r#"[{"$group":{"_id":"$status","avg":{"$avg":"$score"},"min":{"$min":"$score"},"max":{"$max":"$score"}}},{"$sort":{"avg":-1}},{"$limit":1}]"#,
+    );
+    assert_eq!(
+        stats,
+        vec![serde_json::json!({
+            "_id": "complete",
+            "avg": 87.5,
+            "min": 80,
+            "max": 95
+        })]
+    );
 
     *shutdown.lock().unwrap() = true;
     handle.join().unwrap();

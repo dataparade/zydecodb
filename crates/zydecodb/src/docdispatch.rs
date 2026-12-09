@@ -259,6 +259,15 @@ fn doc_put(
     }
 
     let outcome = with_catalog_engine_write(engine, catalog, |cat, guard| {
+        if p.if_absent
+            && store::doc_revision(guard, cat, prefix, &p.collection, &p.doc_id)?.is_some()
+        {
+            return Err(DocError::DuplicateKey(format!(
+                "document '{}' already exists in '{}'",
+                String::from_utf8_lossy(&p.doc_id),
+                p.collection
+            )));
+        }
         store::upsert_with_expiry(
             guard,
             cat,
@@ -454,17 +463,26 @@ fn index_def(
         } else {
             Some(p.expire_after_seconds)
         };
-        let r = store::define_index_directed(
-            &mut guard,
-            &mut cat,
-            prefix,
-            &p.collection,
-            &p.index_name,
-            p.fields,
-            p.directions,
-            p.unique,
-            ttl,
-        );
+        let partial_filter = if p.partial_filter.is_empty() {
+            Ok(None)
+        } else {
+            zydecodb_document::catalog::parse_partial_filter(&p.partial_filter).map(Some)
+        };
+        let r = match partial_filter {
+            Ok(pf) => store::define_index_full(
+                &mut guard,
+                &mut cat,
+                prefix,
+                &p.collection,
+                &p.index_name,
+                p.fields,
+                p.directions,
+                p.unique,
+                ttl,
+                pf,
+            ),
+            Err(e) => Err(e),
+        };
         let seq = guard.last_buffered_seq();
         let s = guard.take_write_slowdown();
         ((r, seq), s)
@@ -614,17 +632,31 @@ fn update_cmd(
         max_sort_buffer,
     )?;
     let (outcome, seq) = with_catalog_engine_write(engine, catalog, |cat, guard| {
-        let modified =
-            update::apply_to_ids(guard, cat, prefix, &p.collection, &ids, &upd, Some(&filter))?;
+        let (modified, after_doc) = update::apply_to_ids_returning(
+            guard,
+            cat,
+            prefix,
+            &p.collection,
+            &ids,
+            &upd,
+            Some(&filter),
+            p.return_after,
+        )?;
         if modified > 0 || !p.upsert {
             let seq = guard.last_buffered_seq();
-            return Ok::<_, DocError>((UpdateWriteOutcome::Updated { modified }, seq));
+            return Ok::<_, DocError>((
+                UpdateWriteOutcome::Updated {
+                    modified,
+                    document: after_doc,
+                },
+                seq,
+            ));
         }
         // Upsert path: still under the write lock — another writer may have
         // inserted a match between candidate selection and now.
         let snap = guard.snapshot_owned();
         if let Some(id) = query::find_first_id(&snap, cat, prefix, &p.collection, &filter)? {
-            let modified = update::apply_to_ids(
+            let (modified, after_doc) = update::apply_to_ids_returning(
                 guard,
                 cat,
                 prefix,
@@ -632,37 +664,87 @@ fn update_cmd(
                 &[id],
                 &upd,
                 Some(&filter),
+                p.return_after,
             )?;
             let seq = guard.last_buffered_seq();
-            return Ok((UpdateWriteOutcome::Updated { modified }, seq));
+            return Ok((
+                UpdateWriteOutcome::Updated {
+                    modified,
+                    document: after_doc,
+                },
+                seq,
+            ));
         }
         let (doc_id, body) = update::materialize_upsert(&filter, &upd)?;
         store::upsert_with_expiry(guard, cat, prefix, &p.collection, &doc_id, &body, true, 0)?;
         let seq = guard.last_buffered_seq();
         let upserted_id = String::from_utf8(doc_id)
             .map_err(|_| DocError::Protocol("upserted _id must be valid UTF-8".into()))?;
-        Ok((UpdateWriteOutcome::Upserted { upserted_id }, seq))
+        let document = if p.return_after {
+            let mut val = zydecodb_document::binary::ValueView::new(&body).to_value()?;
+            if let serde_json::Value::Object(map) = &mut val {
+                map.entry("_id".to_string())
+                    .or_insert_with(|| serde_json::Value::String(upserted_id.clone()));
+            }
+            Some(val)
+        } else {
+            None
+        };
+        Ok((
+            UpdateWriteOutcome::Upserted {
+                upserted_id,
+                document,
+            },
+            seq,
+        ))
     })?;
     // One durability wait covers the whole (possibly atomic) write set above.
     commit.commit(seq, p.relaxed).map_err(EngineError::from)?;
     match outcome {
-        UpdateWriteOutcome::Updated { modified } => Ok(ResponseEnvelope::ok(
-            format!("{{\"matched\":{modified},\"modified\":{modified}}}").into_bytes(),
-        )),
-        UpdateWriteOutcome::Upserted { upserted_id } => Ok(ResponseEnvelope::ok(
-            serde_json::to_vec(&serde_json::json!({
+        UpdateWriteOutcome::Updated { modified, document } => {
+            if let Some(doc) = document {
+                Ok(ResponseEnvelope::ok(
+                    serde_json::to_vec(&serde_json::json!({
+                        "matched": modified,
+                        "modified": modified,
+                        "document": doc,
+                    }))
+                    .expect("update response is valid JSON"),
+                ))
+            } else {
+                Ok(ResponseEnvelope::ok(
+                    format!("{{\"matched\":{modified},\"modified\":{modified}}}").into_bytes(),
+                ))
+            }
+        }
+        UpdateWriteOutcome::Upserted {
+            upserted_id,
+            document,
+        } => {
+            let mut body = serde_json::json!({
                 "matched": 0,
                 "modified": 0,
                 "upserted_id": upserted_id,
-            }))
-            .expect("upsert response is valid JSON"),
-        )),
+            });
+            if let Some(doc) = document {
+                body["document"] = doc;
+            }
+            Ok(ResponseEnvelope::ok(
+                serde_json::to_vec(&body).expect("upsert response is valid JSON"),
+            ))
+        }
     }
 }
 
 enum UpdateWriteOutcome {
-    Updated { modified: u64 },
-    Upserted { upserted_id: String },
+    Updated {
+        modified: u64,
+        document: Option<serde_json::Value>,
+    },
+    Upserted {
+        upserted_id: String,
+        document: Option<serde_json::Value>,
+    },
 }
 
 /// Filter-based delete, same candidate-then-write shape as `update_cmd`.
@@ -888,6 +970,7 @@ mod tests {
             multi: false,
             relaxed,
             upsert: false,
+            return_after: false,
         }
         .encode()
     }

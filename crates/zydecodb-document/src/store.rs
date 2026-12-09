@@ -4,7 +4,7 @@
 //! all index put/delete ops succeed or fail together (one WAL record, one CRC),
 //! so a crash can never leave indexes disagreeing with the body.
 
-use crate::catalog::{Catalog, CollectionMeta, CounterDelta, IndexMeta};
+use crate::catalog::{Catalog, CollectionMeta, CounterDelta, IndexMeta, PartialCond};
 use crate::error::{DocError, DocResult};
 use crate::{encoding, keys};
 use serde_json::Value;
@@ -16,26 +16,29 @@ use zydecodb_engine::keys::MAX_BATCH_KEYS;
 pub const VK_RAW: u8 = 0x00;
 pub const VK_ZDOC: u8 = 0x01;
 
-/// Ops for one document write plus the catalog counter delta it implies.
-/// `doc_delta` is +1 for an insert, 0 for a replace, -1 for a delete; every
-/// index entry count moves by the same delta (one entry per doc per index).
+/// Ops for one document write plus the catalog counter deltas it implies.
+/// `doc_delta` is +1 for an insert, 0 for a replace, -1 for a delete;
+/// `index_deltas` records exact per-index `(index_id, delta)` changes (which
+/// can differ from `doc_delta` when partial/sparse indexes are present).
 #[derive(Debug)]
 pub struct WriteOps {
     pub ops: Vec<BatchOp>,
     pub collection_id: u32,
     pub doc_delta: i64,
+    pub index_deltas: Vec<(u32, i64)>,
 }
 
-/// Build the set of index keys this document occupies across all of the
-/// collection's indexes.
+/// Build the set of `(index_id, index_key)` pairs this document occupies across
+/// all of the collection's indexes whose partial predicate matches.
 fn index_keys_for(
     coll: &CollectionMeta,
     prefix: &[u8],
     doc_id: &[u8],
     doc: &Value,
-) -> Vec<Vec<u8>> {
+) -> Vec<(u32, Vec<u8>)> {
     coll.indexes
         .iter()
+        .filter(|idx| idx.matches_partial(doc))
         .map(|idx| {
             let vals: Vec<Value> = idx
                 .fields
@@ -43,7 +46,7 @@ fn index_keys_for(
                 .map(|f| encoding::extract_path(doc, f))
                 .collect();
             let enc = encoding::encode_fields_with_directions(&vals, &idx.ascending());
-            keys::index_key(prefix, coll.id, idx.id, &enc, doc_id)
+            (idx.id, keys::index_key(prefix, coll.id, idx.id, &enc, doc_id))
         })
         .collect()
 }
@@ -54,16 +57,17 @@ fn index_keys_for_view(
     prefix: &[u8],
     doc_id: &[u8],
     view: &crate::binary::ValueView<'_>,
-) -> Vec<Vec<u8>> {
+) -> Vec<(u32, Vec<u8>)> {
     coll.indexes
         .iter()
+        .filter(|idx| idx.matches_partial_view(view))
         .map(|idx| {
             let enc = encoding::encode_fields_from_view_with_directions(
                 view,
                 &idx.fields,
                 &idx.ascending(),
             );
-            keys::index_key(prefix, coll.id, idx.id, &enc, doc_id)
+            (idx.id, keys::index_key(prefix, coll.id, idx.id, &enc, doc_id))
         })
         .collect()
 }
@@ -157,14 +161,16 @@ fn enforce_unique_enc(
     coll: &CollectionMeta,
     prefix: &[u8],
     doc_id: &[u8],
-    encoded_fields: impl Fn(&IndexMeta) -> Vec<u8>,
+    encoded_fields: impl Fn(&IndexMeta) -> Option<Vec<u8>>,
 ) -> DocResult<()> {
     if !coll.indexes.iter().any(|i| i.unique) {
         return Ok(());
     }
     let snap = engine.snapshot_owned();
     for idx in coll.indexes.iter().filter(|i| i.unique) {
-        let enc = encoded_fields(idx);
+        let Some(enc) = encoded_fields(idx) else {
+            continue;
+        };
         // Range covering every index entry whose encoded fields equal `enc`. The
         // order-preserving field encoding is prefix-free, so only `doc_id`
         // suffixes follow `enc` inside this range.
@@ -193,12 +199,15 @@ fn enforce_unique(
     new_doc: &Value,
 ) -> DocResult<()> {
     enforce_unique_enc(engine, coll, prefix, doc_id, |idx| {
+        if !idx.matches_partial(new_doc) {
+            return None;
+        }
         let vals: Vec<Value> = idx
             .fields
             .iter()
             .map(|f| encoding::extract_path(new_doc, f))
             .collect();
-        encoding::encode_fields_with_directions(&vals, &idx.ascending())
+        Some(encoding::encode_fields_with_directions(&vals, &idx.ascending()))
     })
 }
 
@@ -210,7 +219,14 @@ fn enforce_unique_view(
     view: &crate::binary::ValueView<'_>,
 ) -> DocResult<()> {
     enforce_unique_enc(engine, coll, prefix, doc_id, |idx| {
-        encoding::encode_fields_from_view_with_directions(view, &idx.fields, &idx.ascending())
+        if !idx.matches_partial_view(view) {
+            return None;
+        }
+        Some(encoding::encode_fields_from_view_with_directions(
+            view,
+            &idx.fields,
+            &idx.ascending(),
+        ))
     })
 }
 
@@ -297,7 +313,7 @@ fn upsert_ops_with_old_inner(
 
     // ZDoc path: index/TTL/unique use ValueView path extraction — never build a
     // full serde_json tree for the new body under the engine lock.
-    let (expires_at, old_keys, new_keys, existed) = if is_zdoc {
+    let (expires_at, old_entries, new_entries, existed) = if is_zdoc {
         let view = crate::binary::ValueView::new(payload);
         if check_unique {
             enforce_unique_view(engine, coll, prefix, doc_id, &view)?;
@@ -307,20 +323,13 @@ fn upsert_ops_with_old_inner(
         } else {
             expires_at
         };
-        let (old_keys, existed) = if let Some(old) = old_doc {
-            (
-                index_keys_for(coll, prefix, doc_id, old)
-                    .into_iter()
-                    .collect::<BTreeSet<Vec<u8>>>(),
-                true,
-            )
+        let (old_entries, existed) = if let Some(old) = old_doc {
+            (index_keys_for(coll, prefix, doc_id, old), true)
         } else {
             old_index_keys(engine, coll, prefix, doc_id, &doc_key)?
         };
-        let new_keys: BTreeSet<Vec<u8>> = index_keys_for_view(coll, prefix, doc_id, &view)
-            .into_iter()
-            .collect();
-        (expires_at, old_keys, new_keys, existed)
+        let new_entries = index_keys_for_view(coll, prefix, doc_id, &view);
+        (expires_at, old_entries, new_entries, existed)
     } else {
         let new_doc: Value =
             serde_json::from_slice(payload).map_err(|e| DocError::InvalidJson(e.to_string()))?;
@@ -332,21 +341,28 @@ fn upsert_ops_with_old_inner(
         } else {
             expires_at
         };
-        let (old_keys, existed) = if let Some(old) = old_doc {
-            (
-                index_keys_for(coll, prefix, doc_id, old)
-                    .into_iter()
-                    .collect::<BTreeSet<Vec<u8>>>(),
-                true,
-            )
+        let (old_entries, existed) = if let Some(old) = old_doc {
+            (index_keys_for(coll, prefix, doc_id, old), true)
         } else {
             old_index_keys(engine, coll, prefix, doc_id, &doc_key)?
         };
-        let new_keys: BTreeSet<Vec<u8>> = index_keys_for(coll, prefix, doc_id, &new_doc)
-            .into_iter()
-            .collect();
-        (expires_at, old_keys, new_keys, existed)
+        let new_entries = index_keys_for(coll, prefix, doc_id, &new_doc);
+        (expires_at, old_entries, new_entries, existed)
     };
+
+    let old_idx_ids: BTreeSet<u32> = old_entries.iter().map(|(id, _)| *id).collect();
+    let new_idx_ids: BTreeSet<u32> = new_entries.iter().map(|(id, _)| *id).collect();
+    let mut index_deltas = Vec::new();
+    for idx in &coll.indexes {
+        let delta = i64::from(new_idx_ids.contains(&idx.id))
+            - i64::from(old_idx_ids.contains(&idx.id));
+        if delta != 0 {
+            index_deltas.push((idx.id, delta));
+        }
+    }
+
+    let old_keys: BTreeSet<Vec<u8>> = old_entries.into_iter().map(|(_, k)| k).collect();
+    let new_keys: BTreeSet<Vec<u8>> = new_entries.into_iter().map(|(_, k)| k).collect();
 
     let mut ops: Vec<BatchOp> = Vec::with_capacity(1 + old_keys.len() + new_keys.len());
     let mut value = Vec::with_capacity(1 + payload.len());
@@ -382,6 +398,7 @@ fn upsert_ops_with_old_inner(
         ops,
         collection_id: coll.id,
         doc_delta: if existed { 0 } else { 1 },
+        index_deltas,
     })
 }
 
@@ -399,7 +416,7 @@ fn old_index_keys(
     prefix: &[u8],
     doc_id: &[u8],
     doc_key: &[u8],
-) -> DocResult<(BTreeSet<Vec<u8>>, bool)> {
+) -> DocResult<(Vec<(u32, Vec<u8>)>, bool)> {
     Ok(match engine.get_including_expired(doc_key)? {
         Some(stored) if !stored.is_empty() => {
             let old_kind = stored[0];
@@ -407,19 +424,15 @@ fn old_index_keys(
             let keys = if old_kind == VK_ZDOC {
                 let view = crate::binary::ValueView::new(old_payload);
                 index_keys_for_view(coll, prefix, doc_id, &view)
-                    .into_iter()
-                    .collect()
             } else {
                 match serde_json::from_slice::<Value>(old_payload) {
-                    Ok(old) => index_keys_for(coll, prefix, doc_id, &old)
-                        .into_iter()
-                        .collect(),
-                    Err(_) => BTreeSet::new(),
+                    Ok(old) => index_keys_for(coll, prefix, doc_id, &old),
+                    Err(_) => Vec::new(),
                 }
             };
             (keys, true)
         }
-        _ => (BTreeSet::new(), false),
+        _ => (Vec::new(), false),
     })
 }
 
@@ -476,6 +489,7 @@ pub fn delete_ops(
         ops: Vec::new(),
         collection_id: coll.id,
         doc_delta: 0,
+        index_deltas: Vec::new(),
     };
     let stored = match engine.get(&doc_key)? {
         Some(v) => v,
@@ -490,20 +504,23 @@ pub fn delete_ops(
     }
 
     let mut ops: Vec<BatchOp> = vec![BatchOp::Del { key: doc_key }];
+    let mut index_deltas: Vec<(u32, i64)> = Vec::new();
     let payload = strip_value_kind(&stored);
     // A body that cannot be decoded (empty or garbage) has no derivable index
     // keys; the body row is still removed so an operator can clear it.
     match stored.first() {
         Some(&VK_ZDOC) => {
             let view = crate::binary::ValueView::new(payload);
-            for k in index_keys_for_view(coll, prefix, doc_id, &view) {
+            for (idx_id, k) in index_keys_for_view(coll, prefix, doc_id, &view) {
                 ops.push(BatchOp::Del { key: k });
+                index_deltas.push((idx_id, -1));
             }
         }
         Some(_) => {
             if let Ok(old) = serde_json::from_slice::<Value>(payload) {
-                for k in index_keys_for(coll, prefix, doc_id, &old) {
+                for (idx_id, k) in index_keys_for(coll, prefix, doc_id, &old) {
                     ops.push(BatchOp::Del { key: k });
+                    index_deltas.push((idx_id, -1));
                 }
             }
         }
@@ -517,6 +534,7 @@ pub fn delete_ops(
         ops,
         collection_id: coll.id,
         doc_delta: -1,
+        index_deltas,
     })
 }
 
@@ -610,6 +628,20 @@ pub fn commit_with_deltas(
     write_counted_chunk(engine, catalog, ops, &deltas)
 }
 
+/// Single-batch commit with explicit [`CounterDelta`]s (bounded transactions
+/// with partial/sparse indexes).
+pub fn commit_with_counter_deltas(
+    engine: &mut Engine,
+    catalog: &mut Catalog,
+    ops: Vec<BatchOp>,
+    deltas: &[CounterDelta],
+) -> DocResult<u64> {
+    if ops.is_empty() {
+        return Ok(0);
+    }
+    write_counted_chunk(engine, catalog, ops, deltas)
+}
+
 /// Submit pre-built per-document writes: one atomic batch when the total fits,
 /// otherwise chunked. Each chunk carries the counter records of every
 /// collection it touches, reflecting every delta up through that chunk, so a
@@ -635,7 +667,7 @@ pub(crate) fn commit_batches(
         if w.ops.is_empty() {
             continue;
         }
-        let counts = w.doc_delta != 0;
+        let counts = w.doc_delta != 0 || !w.index_deltas.is_empty();
         let slots_after =
             touched.len() + usize::from(counts && !touched.contains(&w.collection_id));
         // Flush when this document's ops plus the chunk's counter records
@@ -648,10 +680,17 @@ pub(crate) fn commit_batches(
         }
         if counts {
             touched.insert(w.collection_id);
-            deltas.push(CounterDelta::Doc {
-                collection_id: w.collection_id,
-                delta: w.doc_delta,
-            });
+            if w.doc_delta != 0 {
+                deltas.push(CounterDelta::DocOnly {
+                    collection_id: w.collection_id,
+                    delta: w.doc_delta,
+                });
+            }
+            for (index_id, delta) in w.index_deltas {
+                if delta != 0 {
+                    deltas.push(CounterDelta::Index { index_id, delta });
+                }
+            }
         }
         all.append(&mut w.ops);
     }
@@ -676,6 +715,9 @@ pub fn unique_encodings_for_doc(
         .ok_or_else(|| DocError::CollectionNotFound(collection.to_string()))?;
     let mut out = Vec::new();
     for idx in coll.indexes.iter().filter(|i| i.unique) {
+        if !idx.matches_partial(doc) {
+            continue;
+        }
         let vals: Vec<Value> = idx
             .fields
             .iter()
@@ -770,6 +812,7 @@ pub fn define_index(
 }
 
 /// Like [`define_index`] with per-field ascending flags (`directions` empty = all ASC).
+#[allow(clippy::too_many_arguments)]
 pub fn define_index_directed(
     engine: &mut Engine,
     catalog: &mut Catalog,
@@ -781,10 +824,9 @@ pub fn define_index_directed(
     unique: bool,
     expire_after_seconds: Option<u64>,
 ) -> DocResult<()> {
-    // Work on a copy so the live catalog is mutated only after the backfill and
-    // persist both succeed.
-    let mut working = catalog.clone();
-    let meta = working.add_index_directed(
+    define_index_full(
+        engine,
+        catalog,
         prefix,
         collection,
         index_name,
@@ -792,6 +834,36 @@ pub fn define_index_directed(
         directions,
         unique,
         expire_after_seconds,
+        None,
+    )
+}
+
+/// Full index definition including optional partial filter predicate.
+#[allow(clippy::too_many_arguments)]
+pub fn define_index_full(
+    engine: &mut Engine,
+    catalog: &mut Catalog,
+    prefix: &[u8],
+    collection: &str,
+    index_name: &str,
+    fields: Vec<String>,
+    directions: Vec<bool>,
+    unique: bool,
+    expire_after_seconds: Option<u64>,
+    partial_filter: Option<Vec<PartialCond>>,
+) -> DocResult<()> {
+    // Work on a copy so the live catalog is mutated only after the backfill and
+    // persist both succeed.
+    let mut working = catalog.clone();
+    let meta = working.add_index_full(
+        prefix,
+        collection,
+        index_name,
+        fields,
+        directions,
+        unique,
+        expire_after_seconds,
+        partial_filter,
     )?;
     let collection_id = working
         .collection(prefix, collection)
@@ -856,6 +928,9 @@ fn backfill_entry(stored: &[u8], idx: &IndexMeta) -> DocResult<Option<(Vec<u8>, 
     let dirs = idx.ascending();
     if value_kind(stored)? == VK_ZDOC {
         let view = crate::binary::ValueView::new(strip_value_kind(stored));
+        if !idx.matches_partial_view(&view) {
+            return Ok(None);
+        }
         return Ok(Some((
             encoding::encode_fields_from_view_with_directions(&view, &idx.fields, &dirs),
             derive_ttl_expires_at_view(&view, idx),
@@ -865,6 +940,9 @@ fn backfill_entry(stored: &[u8], idx: &IndexMeta) -> DocResult<Option<(Vec<u8>, 
         Ok(d) => d,
         Err(_) => return Ok(None),
     };
+    if !idx.matches_partial(&doc) {
+        return Ok(None);
+    }
     let vals: Vec<Value> = idx
         .fields
         .iter()

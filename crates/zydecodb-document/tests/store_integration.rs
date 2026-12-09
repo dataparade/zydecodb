@@ -1177,3 +1177,149 @@ fn corrupt_zdoc_body_is_reported_not_a_panic() {
         assert_eq!(page.rows.len(), 1, "after delete #{i}");
     }
 }
+
+#[test]
+fn partial_and_sparse_unique_indexes_maintain_invariants_and_exact_counters() {
+    use serde_json::json;
+    use zydecodb_document::update::{self, UpdateDoc};
+    let dir = TempDir::new().unwrap();
+    let mut e = open(&dir);
+    let mut cat = Catalog::default();
+
+    // Seed before index creation to test partial backfill + counter accuracy.
+    let seed = [
+        (b"a1".as_slice(), json!({"track_id": "t1", "status": "failed"})),
+        (b"a2".as_slice(), json!({"track_id": "t1", "status": "failed"})),
+        (b"a3".as_slice(), json!({"track_id": "t1", "status": "pending"})),
+    ];
+    cat.ensure_collection(PREFIX, "analyses");
+    cat.persist(&mut e).unwrap();
+    for (id, doc) in seed {
+        let zdoc = zydecodb_document::binary::ZDocBuilder::from_value(&doc);
+        store::upsert(&mut e, &mut cat, PREFIX, "analyses", id, &zdoc, true).unwrap();
+    }
+
+    let pending_pf =
+        zydecodb_document::catalog::parse_partial_filter(br#"{"status":"pending"}"#).unwrap();
+    store::define_index_full(
+        &mut e,
+        &mut cat,
+        PREFIX,
+        "analyses",
+        "uniq_pending",
+        vec!["track_id".into()],
+        vec![true],
+        true,
+        None,
+        Some(pending_pf),
+    )
+    .unwrap();
+
+    // Backfill counted only the 1 pending document.
+    assert_eq!(cat.collection(PREFIX, "analyses").unwrap().doc_count, 3);
+    assert_eq!(
+        cat.collection(PREFIX, "analyses").unwrap().indexes[0].entry_count,
+        1
+    );
+
+    // Second pending for t1 conflicts.
+    let dup_pending = zydecodb_document::binary::ZDocBuilder::from_value(
+        &json!({"track_id": "t1", "status": "pending"}),
+    );
+    let err = store::upsert(&mut e, &mut cat, PREFIX, "analyses", b"a4", &dup_pending, true)
+        .unwrap_err();
+    assert!(matches!(err, DocError::DuplicateKey(_)), "got {err:?}");
+
+    // Another failed for t1 succeeds (outside partial predicate).
+    let another_failed = zydecodb_document::binary::ZDocBuilder::from_value(
+        &json!({"track_id": "t1", "status": "failed"}),
+    );
+    store::upsert(
+        &mut e,
+        &mut cat,
+        PREFIX,
+        "analyses",
+        b"a4",
+        &another_failed,
+        true,
+    )
+    .unwrap();
+    assert_eq!(cat.collection(PREFIX, "analyses").unwrap().doc_count, 4);
+    assert_eq!(
+        cat.collection(PREFIX, "analyses").unwrap().indexes[0].entry_count,
+        1
+    );
+
+    // Transition a3 from pending -> failed: doc_count stays 4, index entry_count drops to 0.
+    let to_failed = UpdateDoc::parse(&json!({"$set": {"status": "failed"}})).unwrap();
+    update::apply_to_id(&mut e, &mut cat, PREFIX, "analyses", b"a3", &to_failed).unwrap();
+    assert_eq!(cat.collection(PREFIX, "analyses").unwrap().doc_count, 4);
+    assert_eq!(
+        cat.collection(PREFIX, "analyses").unwrap().indexes[0].entry_count,
+        0
+    );
+
+    // Now a5 can become pending for t1!
+    store::upsert(&mut e, &mut cat, PREFIX, "analyses", b"a5", &dup_pending, true).unwrap();
+    assert_eq!(cat.collection(PREFIX, "analyses").unwrap().doc_count, 5);
+    assert_eq!(
+        cat.collection(PREFIX, "analyses").unwrap().indexes[0].entry_count,
+        1
+    );
+
+    // Sparse unique index on nullable stripe_customer_id.
+    let sparse_pf = zydecodb_document::catalog::parse_partial_filter(
+        br#"{"stripe_customer_id":{"$ne":null}}"#,
+    )
+    .unwrap();
+    store::define_index_full(
+        &mut e,
+        &mut cat,
+        PREFIX,
+        "users",
+        "uniq_stripe",
+        vec!["stripe_customer_id".into()],
+        vec![true],
+        true,
+        None,
+        Some(sparse_pf),
+    )
+    .unwrap();
+
+    // Multiple users with null or missing stripe_customer_id do not collide.
+    for (id, doc) in [
+        (b"u1".as_slice(), json!({"email": "a@x.com", "stripe_customer_id": null})),
+        (b"u2".as_slice(), json!({"email": "b@x.com"})),
+        (b"u3".as_slice(), json!({"email": "c@x.com", "stripe_customer_id": "cus_1"})),
+    ] {
+        let zdoc = zydecodb_document::binary::ZDocBuilder::from_value(&doc);
+        store::upsert(&mut e, &mut cat, PREFIX, "users", id, &zdoc, true).unwrap();
+    }
+    assert_eq!(cat.collection(PREFIX, "users").unwrap().doc_count, 3);
+    assert_eq!(
+        cat.collection(PREFIX, "users").unwrap().indexes[0].entry_count,
+        1
+    );
+
+    // Duplicate non-null stripe_customer_id collides.
+    let dup_cus = zydecodb_document::binary::ZDocBuilder::from_value(
+        &json!({"email": "d@x.com", "stripe_customer_id": "cus_1"}),
+    );
+    assert!(matches!(
+        store::upsert(&mut e, &mut cat, PREFIX, "users", b"u4", &dup_cus, true),
+        Err(DocError::DuplicateKey(_))
+    ));
+
+    // Reload catalog from engine and confirm persisted counters match exactly.
+    let reloaded = Catalog::load(&e).unwrap();
+    assert_eq!(reloaded.collection(PREFIX, "analyses").unwrap().doc_count, 5);
+    assert_eq!(
+        reloaded.collection(PREFIX, "analyses").unwrap().indexes[0].entry_count,
+        1
+    );
+    assert_eq!(reloaded.collection(PREFIX, "users").unwrap().doc_count, 3);
+    assert_eq!(
+        reloaded.collection(PREFIX, "users").unwrap().indexes[0].entry_count,
+        1
+    );
+}

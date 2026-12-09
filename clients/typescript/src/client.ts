@@ -76,6 +76,7 @@ export interface UpdateResult {
   matched: number;
   modified: number;
   upserted_id?: string;
+  document?: Record<string, unknown>;
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
@@ -232,6 +233,7 @@ export class Client {
     ifNotExists = true,
     expireAfterSeconds: number | bigint = 0,
     directions?: boolean[],
+    partialFilter?: Buffer,
   ): Promise<boolean> {
     const payload = encodeIndexDef(
       collection,
@@ -240,6 +242,7 @@ export class Client {
       unique,
       expireAfterSeconds,
       directions,
+      partialFilter,
     );
     const conn = await this.pool.acquire();
     let res;
@@ -261,12 +264,13 @@ export class Client {
     body: Buffer,
     relaxed: boolean,
     expiresAt: number | bigint = 0,
+    ifAbsent = false,
   ): Promise<bigint> {
     const out = await this.execute(
       Cmd.DocPut,
-      encodeDocPut(collection, Buffer.from(docId, "utf8"), body, relaxed, expiresAt),
+      encodeDocPut(collection, Buffer.from(docId, "utf8"), body, relaxed, expiresAt, ifAbsent),
       "DocPut",
-      { retryable: true },
+      { retryable: !ifAbsent },
     );
     return decodeU64(out, "DocPut");
   }
@@ -414,10 +418,11 @@ export class Client {
     multi: boolean,
     relaxed: boolean,
     upsert = false,
+    returnAfter = false,
   ): Promise<UpdateResult> {
     const body = await this.execute(
       Cmd.Update,
-      encodeUpdate(collection, filter, update, multi, relaxed, upsert),
+      encodeUpdate(collection, filter, update, multi, relaxed, upsert, returnAfter),
       "Update",
       { retryable: false },
     );

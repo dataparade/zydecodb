@@ -1,6 +1,6 @@
 //! Partial-update operators and the update/delete write paths.
 //!
-//! An update document must use operators (`$set $inc $unset $push $setOnInsert`);
+//! An update document must use operators (`$set $inc $unset $push $pull $addToSet $setOnInsert`);
 //! a bare (non-`$`) document is rejected rather than silently replacing the
 //! whole document. `$setOnInsert` applies only on upsert insert (see
 //! [`materialize_upsert`]); normal updates ignore it.
@@ -37,6 +37,8 @@ enum UpdateOp {
     Unset(String),
     Inc(String, f64),
     Push(String, Value),
+    Pull(String, Value),
+    AddToSet(String, Value),
     /// Insert-only; applied by [`UpdateDoc::apply_on_insert`], skipped by [`UpdateDoc::apply`].
     SetOnInsert(String, Value),
 }
@@ -148,6 +150,11 @@ fn parse_op(op: &str, path: &str, operand: &Value) -> DocResult<UpdateOp> {
             UpdateOp::Inc(path.to_string(), n)
         }
         "$push" => UpdateOp::Push(path.to_string(), operand.clone()),
+        "$pull" => {
+            validate_pull_operand(operand)?;
+            UpdateOp::Pull(path.to_string(), operand.clone())
+        }
+        "$addToSet" => UpdateOp::AddToSet(path.to_string(), operand.clone()),
         "$setOnInsert" => UpdateOp::SetOnInsert(path.to_string(), operand.clone()),
         other => {
             return Err(DocError::BadUpdate(format!(
@@ -339,8 +346,106 @@ impl UpdateOp {
                 arr.push(v.clone());
                 set_path(doc, path, Value::Array(arr))
             }
+            UpdateOp::AddToSet(path, v) => {
+                let mut arr = match get_path(doc, path) {
+                    Some(Value::Array(a)) => a.clone(),
+                    Some(_) => {
+                        return Err(DocError::BadUpdate(format!(
+                            "$addToSet target '{path}' is not an array"
+                        )))
+                    }
+                    None => Vec::new(),
+                };
+                if !arr.iter().any(|elem| values_equal(elem, v)) {
+                    arr.push(v.clone());
+                }
+                set_path(doc, path, Value::Array(arr))
+            }
+            UpdateOp::Pull(path, v) => {
+                let mut arr = match get_path(doc, path) {
+                    Some(Value::Array(a)) => a.clone(),
+                    Some(_) => {
+                        return Err(DocError::BadUpdate(format!(
+                            "$pull target '{path}' is not an array"
+                        )))
+                    }
+                    None => return Ok(()),
+                };
+                match v {
+                    Value::Object(pattern) => {
+                        arr.retain(|elem| !matches_pull_object(elem, pattern));
+                    }
+                    _ => {
+                        arr.retain(|elem| !values_equal(elem, v));
+                    }
+                }
+                set_path(doc, path, Value::Array(arr))
+            }
         }
     }
+}
+
+/// Reject `$`-prefixed operator keys inside `$pull` object operands so
+/// callers cannot assume nested filter expressions (e.g. `{$gt: 1}`) are evaluated.
+fn validate_pull_operand(operand: &Value) -> DocResult<()> {
+    if let Value::Object(map) = operand {
+        for (k, v) in map {
+            if k.starts_with('$') {
+                return Err(DocError::BadUpdate(format!(
+                    "$pull does not support filter operator '{k}' — use plain scalar or field equality"
+                )));
+            }
+            if let Value::Object(inner) = v {
+                for inner_k in inner.keys() {
+                    if inner_k.starts_with('$') {
+                        return Err(DocError::BadUpdate(format!(
+                            "$pull does not support filter operator '{inner_k}' on field '{k}'"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Canonical JSON equality where integral/floating numbers with the same value
+/// (e.g. `1` and `1.0`) compare equal, while preserving exact 64-bit integer
+/// equality when both are integers.
+fn values_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => {
+            if let (Some(xi), Some(yi)) = (x.as_i64(), y.as_i64()) {
+                xi == yi
+            } else if let (Some(xu), Some(yu)) = (x.as_u64(), y.as_u64()) {
+                xu == yu
+            } else {
+                match (x.as_f64(), y.as_f64()) {
+                    (Some(xf), Some(yf)) => xf == yf,
+                    _ => false,
+                }
+            }
+        }
+        (Value::Array(ax), Value::Array(ay)) => {
+            ax.len() == ay.len() && ax.iter().zip(ay.iter()).all(|(x, y)| values_equal(x, y))
+        }
+        (Value::Object(ox), Value::Object(oy)) => {
+            ox.len() == oy.len()
+                && ox
+                    .iter()
+                    .all(|(k, vx)| oy.get(k).is_some_and(|vy| values_equal(vx, vy)))
+        }
+        _ => a == b,
+    }
+}
+
+fn matches_pull_object(elem: &Value, pattern: &Map<String, Value>) -> bool {
+    let Some(obj) = elem.as_object() else {
+        return false;
+    };
+    pattern
+        .iter()
+        .all(|(k, expected)| obj.get(k).is_some_and(|actual| values_equal(actual, expected)))
 }
 
 fn json_number(f: f64) -> Value {
@@ -629,6 +734,24 @@ pub fn apply_to_ids(
     update: &UpdateDoc,
     filter: Option<&crate::filter::Filter>,
 ) -> DocResult<u64> {
+    let (modified, _) =
+        apply_to_ids_returning(engine, catalog, prefix, collection, ids, update, filter, false)?;
+    Ok(modified)
+}
+
+/// Like [`apply_to_ids`], optionally returning the post-mutation JSON document
+/// (with `_id` present) for single-document `UpdateOne` (`return_after: true`).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_to_ids_returning(
+    engine: &mut Engine,
+    catalog: &mut Catalog,
+    prefix: &[u8],
+    collection: &str,
+    ids: &[Vec<u8>],
+    update: &UpdateDoc,
+    filter: Option<&crate::filter::Filter>,
+    return_after: bool,
+) -> DocResult<(u64, Option<Value>)> {
     let unique: Vec<crate::catalog::IndexMeta> = catalog
         .collection(prefix, collection)
         .ok_or_else(|| DocError::CollectionNotFound(collection.to_string()))?
@@ -643,6 +766,7 @@ pub fn apply_to_ids(
     let mut claimed: HashSet<(u32, Vec<u8>)> = HashSet::new();
     let mut per_doc: Vec<store::WriteOps> = Vec::with_capacity(ids.len());
     let mut modified: u64 = 0;
+    let mut after_doc: Option<Value> = None;
     for id in ids {
         if let Some((bytes, old)) =
             updated_body(engine, catalog, prefix, collection, id, update, filter)?
@@ -650,6 +774,9 @@ pub fn apply_to_ids(
             if !unique.is_empty() {
                 let view = crate::binary::ValueView::new(&bytes);
                 for idx in &unique {
+                    if !idx.matches_partial_view(&view) {
+                        continue;
+                    }
                     let enc = crate::encoding::encode_fields_from_view_with_directions(
                         &view,
                         &idx.fields,
@@ -675,12 +802,21 @@ pub fn apply_to_ids(
                 0,
                 Some(&old),
             )?;
+            if return_after {
+                let mut val = crate::binary::ValueView::new(&bytes).to_value()?;
+                if let Value::Object(map) = &mut val {
+                    map.entry("_id".to_string()).or_insert_with(|| {
+                        Value::String(String::from_utf8_lossy(id).into_owned())
+                    });
+                }
+                after_doc = Some(val);
+            }
             modified += 1;
             per_doc.push(w);
         }
     }
     store::commit_batches(engine, catalog, per_doc)?;
-    Ok(modified)
+    Ok((modified, after_doc))
 }
 
 /// Build the document that an upsert would insert: equality fields from `filter`
@@ -1065,5 +1201,97 @@ mod tests {
             }
             _ => panic!("expected filtered seg"),
         }
+    }
+
+    #[test]
+    fn add_to_set_creates_missing_and_dedups() {
+        let doc = json!({"_id": "c1"});
+        let out = apply(json!({"$addToSet": {"track_ids": "t1"}}), doc);
+        assert_eq!(out["track_ids"], json!(["t1"]));
+
+        // Duplicate string is not appended.
+        let out = apply(json!({"$addToSet": {"track_ids": "t1"}}), out);
+        assert_eq!(out["track_ids"], json!(["t1"]));
+
+        // Distinct value is appended.
+        let out = apply(json!({"$addToSet": {"track_ids": "t2"}}), out);
+        assert_eq!(out["track_ids"], json!(["t1", "t2"]));
+    }
+
+    #[test]
+    fn add_to_set_canonical_numeric_dedup_and_nested_path() {
+        let doc = json!({"meta": {"nums": [1, 2]}});
+        let out = apply(json!({"$addToSet": {"meta.nums": 1.0}}), doc);
+        assert_eq!(out["meta"]["nums"], json!([1, 2]));
+        let out = apply(json!({"$addToSet": {"meta.nums": 3}}), out);
+        assert_eq!(out["meta"]["nums"], json!([1, 2, 3]));
+    }
+
+    #[test]
+    fn add_to_set_rejects_non_array_and_enforces_depth_cap() {
+        let mut doc = json!({"tags": "not-an-array"});
+        let u = UpdateDoc::parse(&json!({"$addToSet": {"tags": "a"}})).unwrap();
+        let err = u.apply(&mut doc).unwrap_err();
+        assert!(matches!(err, DocError::BadUpdate(_)), "{err}");
+
+        // Depth cap enforcement: deeply nested value rejected.
+        let mut deep = json!(1);
+        for _ in 0..crate::binary::MAX_ZDOC_DEPTH {
+            deep = json!({"a": deep});
+        }
+        let mut target = json!({"arr": []});
+        let u_deep = UpdateDoc::parse(&json!({"$addToSet": {"arr": deep}})).unwrap();
+        let err = u_deep.apply(&mut target).unwrap_err();
+        assert!(matches!(err, DocError::BadUpdate(_)), "{err}");
+    }
+
+    #[test]
+    fn pull_removes_all_matching_scalars_and_handles_missing() {
+        // Missing field is a no-op (does not create empty array).
+        let doc = json!({"_id": "c1"});
+        let out = apply(json!({"$pull": {"track_ids": "t1"}}), doc);
+        assert!(out.get("track_ids").is_none());
+
+        // Removes all matching scalar instances including canonical numeric match.
+        let doc = json!({"track_ids": ["t1", "t2", "t1", "t3"], "nums": [1, 1.0, 2]});
+        let out = apply(
+            json!({"$pull": {"track_ids": "t1", "nums": 1}}),
+            doc,
+        );
+        assert_eq!(out["track_ids"], json!(["t2", "t3"]));
+        assert_eq!(out["nums"], json!([2]));
+    }
+
+    #[test]
+    fn pull_simple_object_match() {
+        let doc = json!({
+            "items": [
+                {"sku": "A", "qty": 1, "note": "keep-other"},
+                {"sku": "B", "qty": 2},
+                {"sku": "A", "qty": 1},
+                "non-object"
+            ]
+        });
+        let out = apply(json!({"$pull": {"items": {"sku": "A", "qty": 1}}}), doc);
+        assert_eq!(out["items"], json!([{"sku": "B", "qty": 2}, "non-object"]));
+    }
+
+    #[test]
+    fn pull_rejects_non_array_and_dollar_operators() {
+        let mut doc = json!({"track_ids": 42});
+        let u = UpdateDoc::parse(&json!({"$pull": {"track_ids": 42}})).unwrap();
+        assert!(matches!(u.apply(&mut doc), Err(DocError::BadUpdate(_))));
+
+        // Top-level $-operator inside $pull operand rejected.
+        let err = UpdateDoc::parse(&json!({"$pull": {"nums": {"$gt": 1}}})).unwrap_err();
+        assert!(matches!(err, DocError::BadUpdate(_)), "{err}");
+
+        // Nested field $-operator inside $pull operand rejected.
+        let err = UpdateDoc::parse(&json!({"$pull": {"items": {"qty": {"$gte": 2}}}})).unwrap_err();
+        assert!(matches!(err, DocError::BadUpdate(_)), "{err}");
+
+        // Filtered positional path rejected on $pull and $addToSet.
+        assert!(UpdateDoc::parse(&json!({"$pull": {"items.$[id=1].tags": "x"}})).is_err());
+        assert!(UpdateDoc::parse(&json!({"$addToSet": {"items.$[id=1].tags": "x"}})).is_err());
     }
 }

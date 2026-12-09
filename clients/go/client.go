@@ -231,7 +231,12 @@ func (c *Client) DefineIndex(ctx context.Context, collection, index string, fiel
 
 // DefineIndexDirected is DefineIndex with per-field ascending flags (nil = all ASC).
 func (c *Client) DefineIndexDirected(ctx context.Context, collection, index string, fields []string, directions []bool, unique, ifNotExists bool, expireAfterSeconds uint64) (bool, error) {
-	payload := proto.EncodeIndexDefDirected(collection, index, fields, directions, unique, expireAfterSeconds)
+	return c.DefineIndexFull(ctx, collection, index, fields, directions, unique, ifNotExists, expireAfterSeconds, nil)
+}
+
+// DefineIndexFull is DefineIndexDirected with an optional partialFilter JSON predicate.
+func (c *Client) DefineIndexFull(ctx context.Context, collection, index string, fields []string, directions []bool, unique, ifNotExists bool, expireAfterSeconds uint64, partialFilter []byte) (bool, error) {
+	payload := proto.EncodeIndexDefFull(collection, index, fields, directions, unique, expireAfterSeconds, partialFilter)
 	conn, err := c.pool.acquire(ctx)
 	if err != nil {
 		return false, err
@@ -256,6 +261,16 @@ func (c *Client) DefineIndexDirected(ctx context.Context, collection, index stri
 // millis; 0 means never expires.
 func (c *Client) PutDocument(ctx context.Context, collection, docID string, body []byte, relaxed bool, expiresAt uint64) (uint64, error) {
 	out, err := c.execute(ctx, proto.CmdDocPut, proto.EncodeDocPut(collection, []byte(docID), body, relaxed, expiresAt), "DocPut", execOptions{retryable: true})
+	if err != nil {
+		return 0, err
+	}
+	return decodeU64(out, "DocPut")
+}
+
+// PutDocumentIfAbsent inserts a document only if docID does not already exist;
+// returns Conflict otherwise. Never retried automatically.
+func (c *Client) PutDocumentIfAbsent(ctx context.Context, collection, docID string, body []byte, relaxed bool, expiresAt uint64) (uint64, error) {
+	out, err := c.execute(ctx, proto.CmdDocPut, proto.EncodeDocPutOptions(collection, []byte(docID), body, relaxed, true, expiresAt), "DocPut", execOptions{retryable: false})
 	if err != nil {
 		return 0, err
 	}
@@ -415,7 +430,12 @@ func (c *Client) findRows(ctx context.Context, collection string, filter []byte,
 // Update applies an update to matching documents and returns the raw JSON
 // summary ({"matched":N,"modified":M}). Never retried automatically.
 func (c *Client) Update(ctx context.Context, collection string, filter, update []byte, multi, relaxed, upsert bool) ([]byte, error) {
-	return c.execute(ctx, proto.CmdUpdate, proto.EncodeUpdate(collection, filter, update, multi, relaxed, upsert), "Update", execOptions{retryable: false})
+	return c.UpdateWithOptions(ctx, collection, filter, update, multi, relaxed, upsert, false)
+}
+
+// UpdateWithOptions is Update with an explicit returnAfter flag (single-doc only).
+func (c *Client) UpdateWithOptions(ctx context.Context, collection string, filter, update []byte, multi, relaxed, upsert, returnAfter bool) ([]byte, error) {
+	return c.execute(ctx, proto.CmdUpdate, proto.EncodeUpdateOptions(collection, filter, update, multi, relaxed, upsert, returnAfter), "Update", execOptions{retryable: false})
 }
 
 // DeleteByFilter deletes matching documents and returns the deleted count.

@@ -23,8 +23,12 @@ const MAX_FIELD_LIST: usize = 256;
 /// Bit 0 of the optional trailing flags byte on write payloads: when set, the
 /// write is acknowledged without waiting for the durability fsync (`relaxed`).
 const FLAG_RELAXED: u8 = 0x01;
-/// Bit 1: filter upsert — insert one document if the update matches nothing.
+/// Bit 1 on UpdatePayload: filter upsert — insert one document if the update matches nothing.
 const FLAG_UPSERT: u8 = 0x02;
+/// Bit 1 on DocPutPayload: fail with Conflict if the document already exists (`if_absent`).
+const FLAG_IF_ABSENT: u8 = 0x02;
+/// Bit 2 on UpdatePayload: return the post-update document in the response (`return_after`, single-doc only).
+const FLAG_RETURN_AFTER: u8 = 0x04;
 
 /// Reject unused write-flag bits. Documented contract: unknown bits must be zero.
 fn check_write_flags(flags: u8, allowed: u8) -> DocResult<()> {
@@ -116,6 +120,9 @@ pub struct DocPutPayload {
     /// Absolute expiry time (unix millis). `0` = never. Optional on the wire:
     /// after the flags byte, an 8-byte big-endian `expires_at` may follow.
     pub expires_at: u64,
+    /// Insert-only: fail with Conflict if a live document already exists at
+    /// `doc_id`. Encoded as bit 1 (`FLAG_IF_ABSENT`) of the flags byte.
+    pub if_absent: bool,
 }
 
 impl DocPutPayload {
@@ -124,7 +131,14 @@ impl DocPutPayload {
         put_lp(&mut out, self.collection.as_bytes());
         put_lp(&mut out, &self.doc_id);
         put_lp(&mut out, &self.body);
-        out.push(if self.relaxed { FLAG_RELAXED } else { 0 });
+        let mut flags = 0u8;
+        if self.relaxed {
+            flags |= FLAG_RELAXED;
+        }
+        if self.if_absent {
+            flags |= FLAG_IF_ABSENT;
+        }
+        out.push(flags);
         if self.expires_at != 0 {
             out.extend_from_slice(&self.expires_at.to_be_bytes());
         }
@@ -137,8 +151,9 @@ impl DocPutPayload {
         let doc_id = r.lp()?.to_vec();
         let body = r.lp()?.to_vec();
         let flags = r.opt_u8();
-        check_write_flags(flags, FLAG_RELAXED)?;
+        check_write_flags(flags, FLAG_RELAXED | FLAG_IF_ABSENT)?;
         let relaxed = flags & FLAG_RELAXED != 0;
+        let if_absent = flags & FLAG_IF_ABSENT != 0;
         let expires_at = if r.remaining() >= 8 {
             let mut buf = [0u8; 8];
             buf.copy_from_slice(r.take(8)?);
@@ -152,6 +167,7 @@ impl DocPutPayload {
             body,
             relaxed,
             expires_at,
+            if_absent,
         })
     }
 }
@@ -181,10 +197,12 @@ impl DocDelPayload {
 }
 
 // ---- IndexDef: [collection][index_name][unique u8][field_count u32]{[field]}
-//      [optional ttl u64][optional 0x02 + N direction bytes] ----
+//      [optional ttl u64][optional 0x02 + N direction bytes][optional 0x03 + lp partial_filter JSON] ----
 
 /// Trailer tag for per-field ascending flags (1=ASC, 0=DESC).
 pub const INDEX_DIR_TAG: u8 = 0x02;
+/// Trailer tag for partial index filter JSON bytes.
+pub const INDEX_PARTIAL_TAG: u8 = 0x03;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexDefPayload {
@@ -193,10 +211,12 @@ pub struct IndexDefPayload {
     pub fields: Vec<String>,
     pub unique: bool,
     /// TTL duration in seconds. `0` = not a TTL index (trailer omitted on wire
-    /// unless directions are present).
+    /// unless directions or partial_filter are present).
     pub expire_after_seconds: u64,
     /// Per-field ascending flags. Empty means all ascending (wire omits DIR_TAG).
     pub directions: Vec<bool>,
+    /// Optional partial index filter JSON bytes (empty = non-partial index).
+    pub partial_filter: Vec<u8>,
 }
 
 impl IndexDefPayload {
@@ -214,7 +234,8 @@ impl IndexDefPayload {
             put_lp(&mut out, f.as_bytes());
         }
         let write_dirs = self.any_descending() && self.directions.len() == self.fields.len();
-        if self.expire_after_seconds != 0 || write_dirs {
+        let write_partial = !self.partial_filter.is_empty();
+        if self.expire_after_seconds != 0 || write_dirs || write_partial {
             out.extend_from_slice(&self.expire_after_seconds.to_be_bytes());
         }
         if write_dirs {
@@ -222,6 +243,10 @@ impl IndexDefPayload {
             for d in &self.directions {
                 out.push(if *d { 1 } else { 0 });
             }
+        }
+        if write_partial {
+            out.push(INDEX_PARTIAL_TAG);
+            put_lp(&mut out, &self.partial_filter);
         }
         out
     }
@@ -259,6 +284,13 @@ impl IndexDefPayload {
             } else {
                 vec![true; count]
             };
+        let partial_filter =
+            if r.remaining() >= 1 && r.buf.get(r.pos).copied() == Some(INDEX_PARTIAL_TAG) {
+                let _tag = r.u8()?;
+                r.lp()?.to_vec()
+            } else {
+                Vec::new()
+            };
         Ok(IndexDefPayload {
             collection,
             index_name,
@@ -266,6 +298,7 @@ impl IndexDefPayload {
             unique,
             expire_after_seconds,
             directions,
+            partial_filter,
         })
     }
 }
@@ -497,6 +530,8 @@ pub struct UpdatePayload {
     pub relaxed: bool,
     /// Insert one document when the update matches nothing (optional on wire).
     pub upsert: bool,
+    /// Return the post-update document in the response (single-doc only).
+    pub return_after: bool,
 }
 
 impl UpdatePayload {
@@ -513,6 +548,9 @@ impl UpdatePayload {
         if self.upsert {
             flags |= FLAG_UPSERT;
         }
+        if self.return_after {
+            flags |= FLAG_RETURN_AFTER;
+        }
         out.push(flags);
         out
     }
@@ -524,7 +562,13 @@ impl UpdatePayload {
         let update = r.lp()?.to_vec();
         let multi = r.u8()? != 0;
         let flags = r.opt_u8();
-        check_write_flags(flags, FLAG_RELAXED | FLAG_UPSERT)?;
+        check_write_flags(flags, FLAG_RELAXED | FLAG_UPSERT | FLAG_RETURN_AFTER)?;
+        let return_after = flags & FLAG_RETURN_AFTER != 0;
+        if return_after && multi {
+            return Err(DocError::Protocol(
+                "return_after is only supported on single-document UpdateOne (multi=false)".into(),
+            ));
+        }
         Ok(UpdatePayload {
             collection,
             filter,
@@ -532,6 +576,7 @@ impl UpdatePayload {
             multi,
             relaxed: flags & FLAG_RELAXED != 0,
             upsert: flags & FLAG_UPSERT != 0,
+            return_after,
         })
     }
 }
@@ -1111,6 +1156,7 @@ mod tests {
             unique: false,
             expire_after_seconds: 0,
             directions: vec![true],
+            partial_filter: Vec::new(),
         };
         let decoded = IndexDefPayload::decode(&ok.encode()).unwrap();
         assert_eq!(decoded.fields, vec!["age".to_string()]);
@@ -1124,6 +1170,7 @@ mod tests {
             body: br#"{}"#.to_vec(),
             relaxed: false,
             expires_at: 0,
+            if_absent: false,
         }
         .encode();
         *put.last_mut().unwrap() |= 0x80;
@@ -1139,11 +1186,28 @@ mod tests {
             multi: false,
             relaxed: false,
             upsert: false,
+            return_after: false,
         }
         .encode();
-        *upd.last_mut().unwrap() |= 0x04;
+        *upd.last_mut().unwrap() |= 0x08;
         assert!(matches!(
             UpdatePayload::decode(&upd),
+            Err(DocError::Protocol(_))
+        ));
+
+        // return_after with multi=true is rejected.
+        let bad_multi = UpdatePayload {
+            collection: "users".into(),
+            filter: br#"{}"#.to_vec(),
+            update: br#"{"$set":{"a":1}}"#.to_vec(),
+            multi: true,
+            relaxed: false,
+            upsert: false,
+            return_after: true,
+        }
+        .encode();
+        assert!(matches!(
+            UpdatePayload::decode(&bad_multi),
             Err(DocError::Protocol(_))
         ));
     }
@@ -1156,11 +1220,12 @@ mod tests {
             body: br#"{"age":30}"#.to_vec(),
             relaxed: false,
             expires_at: 0,
+            if_absent: false,
         };
         assert_eq!(DocPutPayload::decode(&p.encode()).unwrap(), p);
 
         // A payload without the trailing flags byte (older encoder) decodes as
-        // relaxed = false.
+        // relaxed = false, if_absent = false.
         let mut legacy = Vec::new();
         put_lp(&mut legacy, b"users");
         put_lp(&mut legacy, b"u1");
@@ -1172,6 +1237,12 @@ mod tests {
             ..p.clone()
         };
         assert_eq!(DocPutPayload::decode(&relaxed.encode()).unwrap(), relaxed);
+
+        let if_absent = DocPutPayload {
+            if_absent: true,
+            ..p
+        };
+        assert_eq!(DocPutPayload::decode(&if_absent.encode()).unwrap(), if_absent);
     }
 
     #[test]
@@ -1183,6 +1254,7 @@ mod tests {
             unique: true,
             expire_after_seconds: 0,
             directions: vec![true, true],
+            partial_filter: Vec::new(),
         };
         assert_eq!(IndexDefPayload::decode(&p.encode()).unwrap(), p);
         // All-ASC omit direction trailer — wire matches pre-direction encoders.
@@ -1205,6 +1277,7 @@ mod tests {
             unique: false,
             expire_after_seconds: 3600,
             directions: vec![true],
+            partial_filter: Vec::new(),
         };
         assert_eq!(IndexDefPayload::decode(&ttl.encode()).unwrap(), ttl);
 
@@ -1215,10 +1288,23 @@ mod tests {
             unique: false,
             expire_after_seconds: 0,
             directions: vec![true, false],
+            partial_filter: Vec::new(),
         };
         let round = IndexDefPayload::decode(&desc.encode()).unwrap();
         assert_eq!(round.directions, vec![true, false]);
         assert_eq!(round.expire_after_seconds, 0);
+        assert!(round.partial_filter.is_empty());
+
+        let partial = IndexDefPayload {
+            collection: "analyses".into(),
+            index_name: "uniq_pending".into(),
+            fields: vec!["track_id".into()],
+            unique: true,
+            expire_after_seconds: 0,
+            directions: vec![true],
+            partial_filter: br#"{"status":"pending"}"#.to_vec(),
+        };
+        assert_eq!(IndexDefPayload::decode(&partial.encode()).unwrap(), partial);
     }
 
     #[test]
@@ -1290,6 +1376,7 @@ mod tests {
             multi: true,
             relaxed: true,
             upsert: false,
+            return_after: false,
         };
         assert_eq!(UpdatePayload::decode(&u.encode()).unwrap(), u);
 
@@ -1300,6 +1387,7 @@ mod tests {
             multi: false,
             relaxed: false,
             upsert: true,
+            return_after: true,
         };
         assert_eq!(UpdatePayload::decode(&u2.encode()).unwrap(), u2);
 

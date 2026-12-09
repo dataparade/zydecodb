@@ -146,6 +146,120 @@ fn directions_all_ascending(dirs: &[bool]) -> bool {
     dirs.iter().all(|&d| d)
 }
 
+/// Maximum number of top-level conditions in a partial index predicate.
+pub const MAX_PARTIAL_FILTER_CONDS: usize = 16;
+
+/// One condition in a partial index predicate (top-level conjunction only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum PartialCond {
+    /// Field equals a scalar value (bool, number, string, or null).
+    Eq {
+        field: String,
+        value: serde_json::Value,
+    },
+    /// Field exists and is not null (`{"$ne": null}` or `{"$exists": true}`).
+    NotNull { field: String },
+}
+
+fn valid_partial_path(path: &str) -> bool {
+    !path.is_empty()
+        && path
+            .split('.')
+            .all(|seg| !seg.is_empty() && !seg.starts_with('$'))
+}
+
+fn is_partial_scalar(v: &serde_json::Value) -> bool {
+    matches!(
+        v,
+        serde_json::Value::Null
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::Number(_)
+            | serde_json::Value::String(_)
+    )
+}
+
+/// Parse a bounded partial index filter from JSON bytes.
+///
+/// Legal shape: a non-empty JSON object of up to [`MAX_PARTIAL_FILTER_CONDS`]
+/// top-level field conditions, where each condition is either:
+/// - a scalar literal (`"status": "pending"`) or `{"$eq": <scalar>}`
+/// - `{"$ne": null}` or `{"$exists": true}` (non-null / sparse predicate)
+pub fn parse_partial_filter(bytes: &[u8]) -> DocResult<Vec<PartialCond>> {
+    let val: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|e| DocError::BadFilter(format!("partial filter invalid JSON: {e}")))?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| DocError::BadFilter("partial filter must be a JSON object".into()))?;
+    if obj.is_empty() {
+        return Err(DocError::BadFilter("partial filter must not be empty".into()));
+    }
+    if obj.len() > MAX_PARTIAL_FILTER_CONDS {
+        return Err(DocError::BadFilter(format!(
+            "partial filter exceeds {MAX_PARTIAL_FILTER_CONDS} conditions"
+        )));
+    }
+    let mut conds = Vec::with_capacity(obj.len());
+    for (field, spec) in obj {
+        if !valid_partial_path(field) {
+            return Err(DocError::BadFilter(format!(
+                "partial filter invalid field path '{field}'"
+            )));
+        }
+        if is_partial_scalar(spec) {
+            conds.push(PartialCond::Eq {
+                field: field.clone(),
+                value: spec.clone(),
+            });
+            continue;
+        }
+        let Some(inner) = spec.as_object() else {
+            return Err(DocError::BadFilter(format!(
+                "partial filter on '{field}' must be a scalar or {{$eq|$ne|$exists}} object"
+            )));
+        };
+        if inner.len() != 1 {
+            return Err(DocError::BadFilter(format!(
+                "partial filter on '{field}' must contain exactly one operator"
+            )));
+        }
+        let (op, operand) = inner.iter().next().unwrap();
+        match op.as_str() {
+            "$eq" if is_partial_scalar(operand) => {
+                conds.push(PartialCond::Eq {
+                    field: field.clone(),
+                    value: operand.clone(),
+                });
+            }
+            "$ne" if operand.is_null() => {
+                conds.push(PartialCond::NotNull {
+                    field: field.clone(),
+                });
+            }
+            "$exists" if operand == &serde_json::Value::Bool(true) => {
+                conds.push(PartialCond::NotNull {
+                    field: field.clone(),
+                });
+            }
+            _ => {
+                return Err(DocError::BadFilter(format!(
+                    "partial filter unsupported condition '{op}' on '{field}' (only scalar equality, $ne: null, or $exists: true)"
+                )));
+            }
+        }
+    }
+    conds.sort_by(|a, b| {
+        let fa = match a {
+            PartialCond::Eq { field, .. } | PartialCond::NotNull { field } => field,
+        };
+        let fb = match b {
+            PartialCond::Eq { field, .. } | PartialCond::NotNull { field } => field,
+        };
+        fa.cmp(fb)
+    });
+    Ok(conds)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexMeta {
     pub id: u32,
@@ -161,6 +275,10 @@ pub struct IndexMeta {
     /// `field_unix_millis + expire_after_seconds * 1000`. At most one per collection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expire_after_seconds: Option<u64>,
+    /// Optional partial index predicate. When set, only documents satisfying
+    /// every condition emit index entries and participate in unique enforcement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_filter: Option<Vec<PartialCond>>,
     /// Exact count of live index entries. Maintained in the same engine-lock
     /// critical section as document writes and persisted in the collection's
     /// counter record, never in the catalog blob (`default` still accepts the
@@ -181,6 +299,47 @@ impl IndexMeta {
             d.resize(self.fields.len(), true);
             d
         }
+    }
+
+    /// True if `doc` satisfies this index's partial predicate (always true for
+    /// non-partial indexes).
+    pub fn matches_partial(&self, doc: &serde_json::Value) -> bool {
+        let Some(conds) = &self.partial_filter else {
+            return true;
+        };
+        conds.iter().all(|cond| match cond {
+            PartialCond::Eq { field, value } => {
+                let actual = crate::encoding::extract_path(doc, field);
+                let mut a = Vec::new();
+                let mut b = Vec::new();
+                crate::encoding::encode_value(&actual, &mut a);
+                crate::encoding::encode_value(value, &mut b);
+                a == b
+            }
+            PartialCond::NotNull { field } => {
+                !crate::encoding::extract_path(doc, field).is_null()
+            }
+        })
+    }
+
+    /// Zero-copy ZDoc [`crate::binary::ValueView`] counterpart of [`Self::matches_partial`].
+    pub fn matches_partial_view(&self, view: &crate::binary::ValueView<'_>) -> bool {
+        let Some(conds) = &self.partial_filter else {
+            return true;
+        };
+        conds.iter().all(|cond| match cond {
+            PartialCond::Eq { field, value } => {
+                let actual = view.get_path(field);
+                let mut a = Vec::new();
+                let mut b = Vec::new();
+                crate::encoding::encode_view(actual.as_ref(), &mut a);
+                crate::encoding::encode_value(value, &mut b);
+                a == b
+            }
+            PartialCond::NotNull { field } => view
+                .get_path(field)
+                .is_some_and(|v| v.type_byte() != crate::binary::TYPE_NULL),
+        })
     }
 }
 
@@ -445,6 +604,31 @@ impl Catalog {
         unique: bool,
         expire_after_seconds: Option<u64>,
     ) -> DocResult<IndexMeta> {
+        self.add_index_full(
+            prefix,
+            collection,
+            name,
+            fields,
+            directions,
+            unique,
+            expire_after_seconds,
+            None,
+        )
+    }
+
+    /// Full index definition including optional partial filter predicate.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_index_full(
+        &mut self,
+        prefix: &[u8],
+        collection: &str,
+        name: &str,
+        fields: Vec<String>,
+        directions: Vec<bool>,
+        unique: bool,
+        expire_after_seconds: Option<u64>,
+        partial_filter: Option<Vec<PartialCond>>,
+    ) -> DocResult<IndexMeta> {
         if fields.is_empty() {
             return Err(DocError::Protocol(
                 "index must have at least one field".into(),
@@ -460,6 +644,10 @@ impl Catalog {
                 "TTL index must have exactly one field (unix millis)".into(),
             ));
         }
+        let partial_filter = match partial_filter {
+            Some(v) if v.is_empty() => None,
+            other => other,
+        };
         // Persist empty when all-ascending so serde omit/default round-trips cleanly.
         let directions = if directions.is_empty() || directions.iter().all(|&d| d) {
             Vec::new()
@@ -475,6 +663,7 @@ impl Catalog {
             directions,
             unique,
             expire_after_seconds,
+            partial_filter,
             entry_count: 0,
         };
         let c = self

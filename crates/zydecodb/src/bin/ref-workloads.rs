@@ -228,6 +228,7 @@ fn define_index(s: &mut TcpStream, collection: &str, name: &str, fields: &[&str]
         unique: false,
         expire_after_seconds: 0,
         directions: vec![true; fields.len()],
+        partial_filter: Vec::new(),
     };
     let resp = roundtrip(s, &RequestEnvelope::new(Command::IndexDef, p.encode()));
     assert_eq!(resp.status, Status::Ok, "IndexDef: {:?}", resp);
@@ -240,6 +241,7 @@ fn doc_put(s: &mut TcpStream, collection: &str, doc_id: &[u8], body: &str) {
         body: body.as_bytes().to_vec(),
         relaxed: false,
         expires_at: 0,
+        if_absent: false,
     };
     let resp = roundtrip(s, &RequestEnvelope::new(Command::DocPut, p.encode()));
     assert_eq!(resp.status, Status::Ok, "DocPut: {:?}", resp);
@@ -369,6 +371,7 @@ fn run_upsert(addr: SocketAddr, ops: u32) -> WorkloadResult {
                 multi: false,
                 relaxed: false,
                 upsert: true,
+                return_after: false,
             };
             let resp = roundtrip(&mut s, &RequestEnvelope::new(Command::Update, p.encode()));
             assert_eq!(resp.status, Status::Ok, "Update upsert: {:?}", resp);
@@ -400,6 +403,7 @@ fn run_tx_commit(addr: SocketAddr, ops: u32) -> WorkloadResult {
                 body: body.into_bytes(),
                 relaxed: false,
                 expires_at: 0,
+                if_absent: false,
             };
             let put = roundtrip(&mut s, &RequestEnvelope::new(Command::DocPut, p.encode()));
             assert_eq!(put.status, Status::Ok);

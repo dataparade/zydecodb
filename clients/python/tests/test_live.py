@@ -208,3 +208,40 @@ def test_watch_idle_timeout_is_decoupled_from_request_timeout():
         stream.close()
     finally:
         client.close()
+
+
+def test_v15_partial_index_return_after_and_if_absent(db, coll):
+    coll.create_index(
+        ["email"],
+        unique=True,
+        name="uniq_active_email",
+        partial_filter={"status": "active"},
+    )
+    coll.create_index(["stripe_id"], unique=True, name="uniq_stripe_sparse", sparse=True)
+
+    coll.insert_one({"_id": "u1", "email": "a@x.com", "status": "active", "credits": 5})
+    coll.insert_one({"_id": "u2", "email": "a@x.com", "status": "inactive", "credits": 1})
+    with pytest.raises(ConflictError):
+        coll.insert_one({"_id": "u3", "email": "a@x.com", "status": "active", "credits": 1})
+
+    res = coll.update_one(
+        {"_id": "u1"},
+        {"$inc": {"credits": 10}},
+        return_after=True,
+    )
+    assert res["matched"] == 1 and res["modified"] == 1
+    assert res["document"]["credits"] == 15
+
+    with pytest.raises(ConflictError):
+        coll.insert_one({"_id": "u1", "email": "dup@x.com"}, if_absent=True)
+    coll.insert_one({"_id": "u4", "email": "u4@x.com", "status": "inactive"}, if_absent=True)
+
+    with pytest.raises(ConflictError):
+        with db.transaction() as tx:
+            tx.insert_document(coll.name, "u4", {"_id": "u4", "email": "x@x.com"})
+
+    with db.transaction() as tx:
+        tx.insert_document(
+            coll.name, "u5", {"_id": "u5", "email": "u5@x.com", "status": "inactive"}
+        )
+    assert coll.get("u5")["email"] == "u5@x.com"

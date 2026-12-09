@@ -67,10 +67,14 @@ const (
 
 // flagRelaxed is bit 0 of the optional trailing flags byte on write payloads:
 // when set, the write is acknowledged without waiting for the durability fsync.
-// flagUpsert is bit 1: insert one document when an update matches nothing.
+// flagUpsert is bit 1 on Update: insert one document when an update matches nothing.
+// flagIfAbsent is bit 1 on DocPut: fail with Conflict if document already exists.
+// flagReturnAfter is bit 2 on Update: return post-update document (single-doc only).
 const (
-	flagRelaxed byte = 0x01
-	flagUpsert  byte = 0x02
+	flagRelaxed     byte = 0x01
+	flagUpsert      byte = 0x02
+	flagIfAbsent    byte = 0x02
+	flagReturnAfter byte = 0x04
 )
 
 // Watch stream frame kinds (first byte of Ok payloads after subscription open).
@@ -164,13 +168,16 @@ func relaxedByte(relaxed bool) byte {
 	return 0
 }
 
-func updateFlags(relaxed, upsert bool) byte {
+func updateFlags(relaxed, upsert, returnAfter bool) byte {
 	var f byte
 	if relaxed {
 		f |= flagRelaxed
 	}
 	if upsert {
 		f |= flagUpsert
+	}
+	if returnAfter {
+		f |= flagReturnAfter
 	}
 	return f
 }
@@ -186,11 +193,23 @@ func boolByte(v bool) byte {
 // body is the already-serialized JSON document (the codec treats it as opaque).
 // expiresAt is absolute unix millis; 0 omits the trailer (never expires).
 func EncodeDocPut(collection string, docID, body []byte, relaxed bool, expiresAt uint64) []byte {
+	return EncodeDocPutOptions(collection, docID, body, relaxed, false, expiresAt)
+}
+
+// EncodeDocPutOptions is EncodeDocPut with an explicit ifAbsent (insert-only) flag.
+func EncodeDocPutOptions(collection string, docID, body []byte, relaxed, ifAbsent bool, expiresAt uint64) []byte {
 	var buf bytes.Buffer
 	putLP(&buf, []byte(collection))
 	putLP(&buf, docID)
 	putLP(&buf, body)
-	buf.WriteByte(relaxedByte(relaxed))
+	var flags byte
+	if relaxed {
+		flags |= flagRelaxed
+	}
+	if ifAbsent {
+		flags |= flagIfAbsent
+	}
+	buf.WriteByte(flags)
 	if expiresAt != 0 {
 		var e [8]byte
 		binary.BigEndian.PutUint64(e[:], expiresAt)
@@ -272,18 +291,26 @@ func EncodeKey(key []byte) []byte {
 // IndexDirTag marks an optional per-field direction trailer on IndexDef.
 const IndexDirTag byte = 0x02
 
+// IndexPartialTag marks an optional partial filter JSON trailer on IndexDef.
+const IndexPartialTag byte = 0x03
+
 // EncodeIndexDef builds an IndexDef payload:
 // [collection][index_name][unique u8][field_count u32]{[field]}
-// [optional expire_after_seconds u64][optional 0x02 + N direction bytes].
-// expireAfterSeconds 0 omits the TTL trailer unless any field is descending.
+// [optional expire_after_seconds u64][optional 0x02 + N direction bytes][optional 0x03 + lp partial_filter JSON].
+// expireAfterSeconds 0 omits the TTL trailer unless directions or partialFilter are present.
 // directions nil/empty or all-true omits the direction trailer (all ascending).
 func EncodeIndexDef(collection, index string, fields []string, unique bool, expireAfterSeconds uint64) []byte {
-	return EncodeIndexDefDirected(collection, index, fields, nil, unique, expireAfterSeconds)
+	return EncodeIndexDefFull(collection, index, fields, nil, unique, expireAfterSeconds, nil)
 }
 
 // EncodeIndexDefDirected is EncodeIndexDef with per-field ascending flags
 // (true=ASC, false=DESC). Length must match fields when non-empty.
 func EncodeIndexDefDirected(collection, index string, fields []string, directions []bool, unique bool, expireAfterSeconds uint64) []byte {
+	return EncodeIndexDefFull(collection, index, fields, directions, unique, expireAfterSeconds, nil)
+}
+
+// EncodeIndexDefFull is EncodeIndexDefDirected with an optional partial filter JSON trailer.
+func EncodeIndexDefFull(collection, index string, fields []string, directions []bool, unique bool, expireAfterSeconds uint64, partialFilter []byte) []byte {
 	var buf bytes.Buffer
 	putLP(&buf, []byte(collection))
 	putLP(&buf, []byte(index))
@@ -301,7 +328,8 @@ func EncodeIndexDefDirected(collection, index string, fields []string, direction
 			}
 		}
 	}
-	if expireAfterSeconds != 0 || anyDesc {
+	hasPartial := len(partialFilter) > 0
+	if expireAfterSeconds != 0 || anyDesc || hasPartial {
 		var e [8]byte
 		binary.BigEndian.PutUint64(e[:], expireAfterSeconds)
 		buf.Write(e[:])
@@ -311,6 +339,10 @@ func EncodeIndexDefDirected(collection, index string, fields []string, direction
 		for _, d := range directions {
 			buf.WriteByte(boolByte(d))
 		}
+	}
+	if hasPartial {
+		buf.WriteByte(IndexPartialTag)
+		putLP(&buf, partialFilter)
 	}
 	return buf.Bytes()
 }
@@ -387,12 +419,17 @@ func EncodeFind(collection string, filter []byte, sort []SortKey, proj Projectio
 // EncodeUpdate builds an Update payload:
 // [collection][filter][update][multi u8][flags]. filter/update are opaque JSON.
 func EncodeUpdate(collection string, filter, update []byte, multi, relaxed, upsert bool) []byte {
+	return EncodeUpdateOptions(collection, filter, update, multi, relaxed, upsert, false)
+}
+
+// EncodeUpdateOptions is EncodeUpdate with an explicit returnAfter flag (single-doc only).
+func EncodeUpdateOptions(collection string, filter, update []byte, multi, relaxed, upsert, returnAfter bool) []byte {
 	var buf bytes.Buffer
 	putLP(&buf, []byte(collection))
 	putLP(&buf, filter)
 	putLP(&buf, update)
 	buf.WriteByte(boolByte(multi))
-	buf.WriteByte(updateFlags(relaxed, upsert))
+	buf.WriteByte(updateFlags(relaxed, upsert, returnAfter))
 	return buf.Bytes()
 }
 

@@ -1,5 +1,5 @@
 zydecodb-agent-docs: 1
-zydecodb: 1.4.1
+zydecodb: 1.5.0
 topic: kv
 next: python, tx, query
 
