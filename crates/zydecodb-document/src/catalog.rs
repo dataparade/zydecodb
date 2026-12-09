@@ -192,7 +192,9 @@ pub fn parse_partial_filter(bytes: &[u8]) -> DocResult<Vec<PartialCond>> {
         .as_object()
         .ok_or_else(|| DocError::BadFilter("partial filter must be a JSON object".into()))?;
     if obj.is_empty() {
-        return Err(DocError::BadFilter("partial filter must not be empty".into()));
+        return Err(DocError::BadFilter(
+            "partial filter must not be empty".into(),
+        ));
     }
     if obj.len() > MAX_PARTIAL_FILTER_CONDS {
         return Err(DocError::BadFilter(format!(
@@ -316,9 +318,7 @@ impl IndexMeta {
                 crate::encoding::encode_value(value, &mut b);
                 a == b
             }
-            PartialCond::NotNull { field } => {
-                !crate::encoding::extract_path(doc, field).is_null()
-            }
+            PartialCond::NotNull { field } => !crate::encoding::extract_path(doc, field).is_null(),
         })
     }
 

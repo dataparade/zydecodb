@@ -1242,7 +1242,10 @@ mod tests {
             if_absent: true,
             ..p
         };
-        assert_eq!(DocPutPayload::decode(&if_absent.encode()).unwrap(), if_absent);
+        assert_eq!(
+            DocPutPayload::decode(&if_absent.encode()).unwrap(),
+            if_absent
+        );
     }
 
     #[test]

@@ -190,27 +190,25 @@ fn fetch_inner_matches(
         None
     };
 
-    let push = |stored: &[u8],
-                doc_id: &[u8],
-                entries: &mut Vec<(Vec<Vec<u8>>, Value)>|
-     -> DocResult<()> {
-        if entries.len() >= max_matches {
-            return Err(lookup_error(format!(
-                "more than {max_matches} matches for one outer document"
-            )));
-        }
-        let sort_keys = if spec.sort.is_empty() {
-            Vec::new()
-        } else {
-            query::extract_sort_keys(stored, &spec.sort)
+    let push =
+        |stored: &[u8], doc_id: &[u8], entries: &mut Vec<(Vec<Vec<u8>>, Value)>| -> DocResult<()> {
+            if entries.len() >= max_matches {
+                return Err(lookup_error(format!(
+                    "more than {max_matches} matches for one outer document"
+                )));
+            }
+            let sort_keys = if spec.sort.is_empty() {
+                Vec::new()
+            } else {
+                query::extract_sort_keys(stored, &spec.sort)
+            };
+            let mut doc = stored_to_doc(stored, doc_id)?;
+            if let Some(proj) = &spec.projection {
+                doc = apply_stage_projection(&doc, proj);
+            }
+            entries.push((sort_keys, doc));
+            Ok(())
         };
-        let mut doc = stored_to_doc(stored, doc_id)?;
-        if let Some(proj) = &spec.projection {
-            doc = apply_stage_projection(&doc, proj);
-        }
-        entries.push((sort_keys, doc));
-        Ok(())
-    };
     let keep = |stored: &[u8], doc_id: &[u8]| -> DocResult<bool> {
         store::with_stored_view(stored, |v| Ok(spec.filter.matches(v, Some(doc_id))))
     };

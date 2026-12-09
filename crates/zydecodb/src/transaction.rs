@@ -534,7 +534,14 @@ fn tx_doc_put(
             Ok(p) => p,
             Err(e) => return err_response(&e),
         };
-        (p.collection, p.doc_id, p.body, p.expires_at, p.relaxed, false)
+        (
+            p.collection,
+            p.doc_id,
+            p.body,
+            p.expires_at,
+            p.relaxed,
+            false,
+        )
     } else {
         let p = match wire::DocPutPayload::decode(payload) {
             Ok(p) => p,

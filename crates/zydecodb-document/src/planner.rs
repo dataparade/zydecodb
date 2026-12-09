@@ -125,9 +125,7 @@ fn partial_filter_implied(idx: &IndexMeta, constraints: &HashMap<String, Constra
             encoding::encode_value(value, &mut b);
             a == b
         }
-        PartialCond::NotNull { field } => {
-            constraints.get(field).is_some_and(|c| c.not_null)
-        }
+        PartialCond::NotNull { field } => constraints.get(field).is_some_and(|c| c.not_null),
     })
 }
 

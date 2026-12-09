@@ -443,9 +443,10 @@ fn matches_pull_object(elem: &Value, pattern: &Map<String, Value>) -> bool {
     let Some(obj) = elem.as_object() else {
         return false;
     };
-    pattern
-        .iter()
-        .all(|(k, expected)| obj.get(k).is_some_and(|actual| values_equal(actual, expected)))
+    pattern.iter().all(|(k, expected)| {
+        obj.get(k)
+            .is_some_and(|actual| values_equal(actual, expected))
+    })
 }
 
 fn json_number(f: f64) -> Value {
@@ -734,8 +735,9 @@ pub fn apply_to_ids(
     update: &UpdateDoc,
     filter: Option<&crate::filter::Filter>,
 ) -> DocResult<u64> {
-    let (modified, _) =
-        apply_to_ids_returning(engine, catalog, prefix, collection, ids, update, filter, false)?;
+    let (modified, _) = apply_to_ids_returning(
+        engine, catalog, prefix, collection, ids, update, filter, false,
+    )?;
     Ok(modified)
 }
 
@@ -805,9 +807,8 @@ pub fn apply_to_ids_returning(
             if return_after {
                 let mut val = crate::binary::ValueView::new(&bytes).to_value()?;
                 if let Value::Object(map) = &mut val {
-                    map.entry("_id".to_string()).or_insert_with(|| {
-                        Value::String(String::from_utf8_lossy(id).into_owned())
-                    });
+                    map.entry("_id".to_string())
+                        .or_insert_with(|| Value::String(String::from_utf8_lossy(id).into_owned()));
                 }
                 after_doc = Some(val);
             }
@@ -1254,10 +1255,7 @@ mod tests {
 
         // Removes all matching scalar instances including canonical numeric match.
         let doc = json!({"track_ids": ["t1", "t2", "t1", "t3"], "nums": [1, 1.0, 2]});
-        let out = apply(
-            json!({"$pull": {"track_ids": "t1", "nums": 1}}),
-            doc,
-        );
+        let out = apply(json!({"$pull": {"track_ids": "t1", "nums": 1}}), doc);
         assert_eq!(out["track_ids"], json!(["t2", "t3"]));
         assert_eq!(out["nums"], json!([2]));
     }

@@ -1106,10 +1106,7 @@ pub(crate) fn extract_sort_keys_from_view(
     keys
 }
 
-pub(crate) fn extract_sort_keys_from_value(
-    doc: &Value,
-    sort: &[(String, bool)],
-) -> Vec<Vec<u8>> {
+pub(crate) fn extract_sort_keys_from_value(doc: &Value, sort: &[(String, bool)]) -> Vec<Vec<u8>> {
     let zdoc = crate::binary::ZDocBuilder::from_value(doc);
     extract_sort_keys_from_view(crate::binary::ValueView::new(&zdoc), sort)
 }

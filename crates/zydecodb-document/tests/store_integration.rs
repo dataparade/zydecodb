@@ -1188,9 +1188,18 @@ fn partial_and_sparse_unique_indexes_maintain_invariants_and_exact_counters() {
 
     // Seed before index creation to test partial backfill + counter accuracy.
     let seed = [
-        (b"a1".as_slice(), json!({"track_id": "t1", "status": "failed"})),
-        (b"a2".as_slice(), json!({"track_id": "t1", "status": "failed"})),
-        (b"a3".as_slice(), json!({"track_id": "t1", "status": "pending"})),
+        (
+            b"a1".as_slice(),
+            json!({"track_id": "t1", "status": "failed"}),
+        ),
+        (
+            b"a2".as_slice(),
+            json!({"track_id": "t1", "status": "failed"}),
+        ),
+        (
+            b"a3".as_slice(),
+            json!({"track_id": "t1", "status": "pending"}),
+        ),
     ];
     cat.ensure_collection(PREFIX, "analyses");
     cat.persist(&mut e).unwrap();
@@ -1226,8 +1235,16 @@ fn partial_and_sparse_unique_indexes_maintain_invariants_and_exact_counters() {
     let dup_pending = zydecodb_document::binary::ZDocBuilder::from_value(
         &json!({"track_id": "t1", "status": "pending"}),
     );
-    let err = store::upsert(&mut e, &mut cat, PREFIX, "analyses", b"a4", &dup_pending, true)
-        .unwrap_err();
+    let err = store::upsert(
+        &mut e,
+        &mut cat,
+        PREFIX,
+        "analyses",
+        b"a4",
+        &dup_pending,
+        true,
+    )
+    .unwrap_err();
     assert!(matches!(err, DocError::DuplicateKey(_)), "got {err:?}");
 
     // Another failed for t1 succeeds (outside partial predicate).
@@ -1260,7 +1277,16 @@ fn partial_and_sparse_unique_indexes_maintain_invariants_and_exact_counters() {
     );
 
     // Now a5 can become pending for t1!
-    store::upsert(&mut e, &mut cat, PREFIX, "analyses", b"a5", &dup_pending, true).unwrap();
+    store::upsert(
+        &mut e,
+        &mut cat,
+        PREFIX,
+        "analyses",
+        b"a5",
+        &dup_pending,
+        true,
+    )
+    .unwrap();
     assert_eq!(cat.collection(PREFIX, "analyses").unwrap().doc_count, 5);
     assert_eq!(
         cat.collection(PREFIX, "analyses").unwrap().indexes[0].entry_count,
@@ -1268,10 +1294,9 @@ fn partial_and_sparse_unique_indexes_maintain_invariants_and_exact_counters() {
     );
 
     // Sparse unique index on nullable stripe_customer_id.
-    let sparse_pf = zydecodb_document::catalog::parse_partial_filter(
-        br#"{"stripe_customer_id":{"$ne":null}}"#,
-    )
-    .unwrap();
+    let sparse_pf =
+        zydecodb_document::catalog::parse_partial_filter(br#"{"stripe_customer_id":{"$ne":null}}"#)
+            .unwrap();
     store::define_index_full(
         &mut e,
         &mut cat,
@@ -1288,9 +1313,15 @@ fn partial_and_sparse_unique_indexes_maintain_invariants_and_exact_counters() {
 
     // Multiple users with null or missing stripe_customer_id do not collide.
     for (id, doc) in [
-        (b"u1".as_slice(), json!({"email": "a@x.com", "stripe_customer_id": null})),
+        (
+            b"u1".as_slice(),
+            json!({"email": "a@x.com", "stripe_customer_id": null}),
+        ),
         (b"u2".as_slice(), json!({"email": "b@x.com"})),
-        (b"u3".as_slice(), json!({"email": "c@x.com", "stripe_customer_id": "cus_1"})),
+        (
+            b"u3".as_slice(),
+            json!({"email": "c@x.com", "stripe_customer_id": "cus_1"}),
+        ),
     ] {
         let zdoc = zydecodb_document::binary::ZDocBuilder::from_value(&doc);
         store::upsert(&mut e, &mut cat, PREFIX, "users", id, &zdoc, true).unwrap();
@@ -1312,7 +1343,10 @@ fn partial_and_sparse_unique_indexes_maintain_invariants_and_exact_counters() {
 
     // Reload catalog from engine and confirm persisted counters match exactly.
     let reloaded = Catalog::load(&e).unwrap();
-    assert_eq!(reloaded.collection(PREFIX, "analyses").unwrap().doc_count, 5);
+    assert_eq!(
+        reloaded.collection(PREFIX, "analyses").unwrap().doc_count,
+        5
+    );
     assert_eq!(
         reloaded.collection(PREFIX, "analyses").unwrap().indexes[0].entry_count,
         1

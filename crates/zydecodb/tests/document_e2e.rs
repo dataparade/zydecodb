@@ -1265,9 +1265,18 @@ fn aggregate_min_max_avg_over_wire() {
     let mut s = connect(addr);
 
     for (id, body) in [
-        ("a1", r#"{"user":"u1","cv_score":80,"created_at":"2026-12-01"}"#),
-        ("a2", r#"{"user":"u1","cv_score":90,"created_at":"2026-12-08"}"#),
-        ("a3", r#"{"user":"u2","cv_score":null,"created_at":"2026-12-05"}"#),
+        (
+            "a1",
+            r#"{"user":"u1","cv_score":80,"created_at":"2026-12-01"}"#,
+        ),
+        (
+            "a2",
+            r#"{"user":"u1","cv_score":90,"created_at":"2026-12-08"}"#,
+        ),
+        (
+            "a3",
+            r#"{"user":"u2","cv_score":null,"created_at":"2026-12-05"}"#,
+        ),
     ] {
         doc_put(&mut s, "analyses", id.as_bytes(), body);
     }
@@ -1438,9 +1447,24 @@ fn cross_feature_v15_integration() {
         .encode(),
     );
     assert_eq!(roundtrip(&mut s, &idx_req).status, Status::Ok);
-    doc_put(&mut s, "jobs", b"j1", r#"{"track_id":"t1","status":"complete","score":80}"#);
-    doc_put(&mut s, "jobs", b"j2", r#"{"track_id":"t1","status":"complete","score":95}"#);
-    doc_put(&mut s, "jobs", b"j3", r#"{"track_id":"t1","status":"pending","score":10}"#);
+    doc_put(
+        &mut s,
+        "jobs",
+        b"j1",
+        r#"{"track_id":"t1","status":"complete","score":80}"#,
+    );
+    doc_put(
+        &mut s,
+        "jobs",
+        b"j2",
+        r#"{"track_id":"t1","status":"complete","score":95}"#,
+    );
+    doc_put(
+        &mut s,
+        "jobs",
+        b"j3",
+        r#"{"track_id":"t1","status":"pending","score":10}"#,
+    );
 
     let joined = aggregate(
         &mut s,

@@ -517,7 +517,16 @@ fn group_min_max_enforces_max_memory_bytes_on_large_strings() {
 
     let big = "z".repeat(4096);
     let zdoc = ZDocBuilder::from_value(&json!({"g": "k", "s": big}));
-    store::upsert(&mut engine, &mut catalog, PREFIX, "strings", b"s1", &zdoc, true).unwrap();
+    store::upsert(
+        &mut engine,
+        &mut catalog,
+        PREFIX,
+        "strings",
+        b"s1",
+        &zdoc,
+        true,
+    )
+    .unwrap();
 
     let p = pipeline(json!([
         {"$group": {"_id": "$g", "hi": {"$max": "$s"}}}
@@ -549,16 +558,39 @@ fn pipeline_group_sort_skip_limit_project() {
     catalog.ensure_collection(PREFIX, "sales");
 
     let docs = [
-        ("s1", json!({"region": "north", "amount": 30, "active": true})),
-        ("s2", json!({"region": "north", "amount": 20, "active": true})),
-        ("s3", json!({"region": "south", "amount": 90, "active": true})),
-        ("s4", json!({"region": "east", "amount": 10, "active": true})),
-        ("s5", json!({"region": "west", "amount": 70, "active": false})),
+        (
+            "s1",
+            json!({"region": "north", "amount": 30, "active": true}),
+        ),
+        (
+            "s2",
+            json!({"region": "north", "amount": 20, "active": true}),
+        ),
+        (
+            "s3",
+            json!({"region": "south", "amount": 90, "active": true}),
+        ),
+        (
+            "s4",
+            json!({"region": "east", "amount": 10, "active": true}),
+        ),
+        (
+            "s5",
+            json!({"region": "west", "amount": 70, "active": false}),
+        ),
     ];
     for (id, doc) in docs {
         let zdoc = ZDocBuilder::from_value(&doc);
-        store::upsert(&mut engine, &mut catalog, PREFIX, "sales", id.as_bytes(), &zdoc, true)
-            .unwrap();
+        store::upsert(
+            &mut engine,
+            &mut catalog,
+            PREFIX,
+            "sales",
+            id.as_bytes(),
+            &zdoc,
+            true,
+        )
+        .unwrap();
     }
 
     let pipe = pipeline(json!([
@@ -590,7 +622,14 @@ fn pipeline_lookup_sort_skip_limit_project() {
     catalog.ensure_collection(PREFIX, "users");
     catalog.ensure_collection(PREFIX, "orders");
     catalog
-        .add_index(PREFIX, "orders", "by_user", vec!["user_id".into()], false, None)
+        .add_index(
+            PREFIX,
+            "orders",
+            "by_user",
+            vec!["user_id".into()],
+            false,
+            None,
+        )
         .unwrap();
     catalog.persist(&mut engine).unwrap();
 
@@ -600,11 +639,28 @@ fn pipeline_lookup_sort_skip_limit_project() {
         ("u3", json!({"name": "Cy", "rank": 3, "secret": "s3"})),
     ] {
         let zdoc = ZDocBuilder::from_value(&doc);
-        store::upsert(&mut engine, &mut catalog, PREFIX, "users", id.as_bytes(), &zdoc, true)
-            .unwrap();
+        store::upsert(
+            &mut engine,
+            &mut catalog,
+            PREFIX,
+            "users",
+            id.as_bytes(),
+            &zdoc,
+            true,
+        )
+        .unwrap();
     }
     let o1 = ZDocBuilder::from_value(&json!({"user_id": "u1", "total": 42}));
-    store::upsert(&mut engine, &mut catalog, PREFIX, "orders", b"o1", &o1, true).unwrap();
+    store::upsert(
+        &mut engine,
+        &mut catalog,
+        PREFIX,
+        "orders",
+        b"o1",
+        &o1,
+        true,
+    )
+    .unwrap();
 
     let pipe = pipeline(json!([
         {"$match": {"rank": {"$gte": 1}}},
@@ -680,8 +736,5 @@ fn pipeline_post_stage_validation_and_sort_memory_bound() {
         limits,
     )
     .unwrap_err();
-    assert!(
-        err.to_string().contains("exceeds 256 bytes"),
-        "got: {err}"
-    );
+    assert!(err.to_string().contains("exceeds 256 bytes"), "got: {err}");
 }

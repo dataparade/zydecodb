@@ -1876,8 +1876,20 @@ fn lookup_projection_sort_limit_on_inlj_and_hash_keeps_memory_bounded() {
         }
         catalog.persist(&mut engine).unwrap();
 
-        put(&mut engine, &mut catalog, "tracks", "t1", json!({"title": "Song A"}));
-        put(&mut engine, &mut catalog, "tracks", "t2", json!({"title": "Song B"}));
+        put(
+            &mut engine,
+            &mut catalog,
+            "tracks",
+            "t1",
+            json!({"title": "Song A"}),
+        );
+        put(
+            &mut engine,
+            &mut catalog,
+            "tracks",
+            "t2",
+            json!({"title": "Song B"}),
+        );
 
         let big_blob = "x".repeat(50_000);
         // 3 analyses for t1: one failed (filtered out), two complete (older + newer)

@@ -46,7 +46,10 @@ fn index_keys_for(
                 .map(|f| encoding::extract_path(doc, f))
                 .collect();
             let enc = encoding::encode_fields_with_directions(&vals, &idx.ascending());
-            (idx.id, keys::index_key(prefix, coll.id, idx.id, &enc, doc_id))
+            (
+                idx.id,
+                keys::index_key(prefix, coll.id, idx.id, &enc, doc_id),
+            )
         })
         .collect()
 }
@@ -67,7 +70,10 @@ fn index_keys_for_view(
                 &idx.fields,
                 &idx.ascending(),
             );
-            (idx.id, keys::index_key(prefix, coll.id, idx.id, &enc, doc_id))
+            (
+                idx.id,
+                keys::index_key(prefix, coll.id, idx.id, &enc, doc_id),
+            )
         })
         .collect()
 }
@@ -207,7 +213,10 @@ fn enforce_unique(
             .iter()
             .map(|f| encoding::extract_path(new_doc, f))
             .collect();
-        Some(encoding::encode_fields_with_directions(&vals, &idx.ascending()))
+        Some(encoding::encode_fields_with_directions(
+            &vals,
+            &idx.ascending(),
+        ))
     })
 }
 
@@ -354,8 +363,8 @@ fn upsert_ops_with_old_inner(
     let new_idx_ids: BTreeSet<u32> = new_entries.iter().map(|(id, _)| *id).collect();
     let mut index_deltas = Vec::new();
     for idx in &coll.indexes {
-        let delta = i64::from(new_idx_ids.contains(&idx.id))
-            - i64::from(old_idx_ids.contains(&idx.id));
+        let delta =
+            i64::from(new_idx_ids.contains(&idx.id)) - i64::from(old_idx_ids.contains(&idx.id));
         if delta != 0 {
             index_deltas.push((idx.id, delta));
         }
