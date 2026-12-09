@@ -1092,7 +1092,29 @@ fn stream_offset_page(
     Ok(QueryPage { rows, next_cursor })
 }
 
-fn extract_sort_keys(stored: &[u8], sort: &[(String, bool)]) -> Vec<Vec<u8>> {
+pub(crate) fn extract_sort_keys_from_view(
+    view: crate::binary::ValueView<'_>,
+    sort: &[(String, bool)],
+) -> Vec<Vec<u8>> {
+    let mut keys = Vec::with_capacity(sort.len());
+    for (path, _) in sort {
+        let mut out = Vec::new();
+        let field = view.get_path(path);
+        crate::encoding::encode_view(field.as_ref(), &mut out);
+        keys.push(out);
+    }
+    keys
+}
+
+pub(crate) fn extract_sort_keys_from_value(
+    doc: &Value,
+    sort: &[(String, bool)],
+) -> Vec<Vec<u8>> {
+    let zdoc = crate::binary::ZDocBuilder::from_value(doc);
+    extract_sort_keys_from_view(crate::binary::ValueView::new(&zdoc), sort)
+}
+
+pub(crate) fn extract_sort_keys(stored: &[u8], sort: &[(String, bool)]) -> Vec<Vec<u8>> {
     // An empty (corrupt) body sorts as all-null keys rather than panicking.
     let kind = stored.first().copied().unwrap_or(crate::store::VK_RAW);
     let payload = crate::store::strip_value_kind(stored);
@@ -1106,14 +1128,7 @@ fn extract_sort_keys(stored: &[u8], sort: &[(String, bool)]) -> Vec<Vec<u8>> {
         crate::binary::ValueView::new(&temp_zdoc)
     };
 
-    let mut keys = Vec::with_capacity(sort.len());
-    for (path, _) in sort {
-        let mut out = Vec::new();
-        let field = view.get_path(path);
-        crate::encoding::encode_view(field.as_ref(), &mut out);
-        keys.push(out);
-    }
-    keys
+    extract_sort_keys_from_view(view, sort)
 }
 
 fn buffered_sort_page(
@@ -1174,7 +1189,7 @@ fn buffered_sort_page(
     Ok(QueryPage { rows, next_cursor })
 }
 
-fn compare_sort_keys(a: &[Vec<u8>], b: &[Vec<u8>], sort: &[(String, bool)]) -> Ordering {
+pub(crate) fn compare_sort_keys(a: &[Vec<u8>], b: &[Vec<u8>], sort: &[(String, bool)]) -> Ordering {
     for (i, (_, asc)) in sort.iter().enumerate() {
         let ord = a[i].cmp(&b[i]);
         let ord = if *asc { ord } else { ord.reverse() };
@@ -1187,7 +1202,7 @@ fn compare_sort_keys(a: &[Vec<u8>], b: &[Vec<u8>], sort: &[(String, bool)]) -> O
 
 // --- Projection ------------------------------------------------------------
 
-fn apply_projection(body: &Value, proj: &Option<Projection>) -> Value {
+pub(crate) fn apply_projection(body: &Value, proj: &Option<Projection>) -> Value {
     match proj {
         None => body.clone(),
         Some(Projection::Exclude(paths)) => {

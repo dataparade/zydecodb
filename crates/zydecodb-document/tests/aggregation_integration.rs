@@ -540,3 +540,148 @@ fn group_min_max_enforces_max_memory_bytes_on_large_strings() {
         "expected memory limit error, got: {err}"
     );
 }
+
+#[test]
+fn pipeline_group_sort_skip_limit_project() {
+    let dir = TempDir::new().unwrap();
+    let mut engine = open(&dir);
+    let mut catalog = Catalog::default();
+    catalog.ensure_collection(PREFIX, "sales");
+
+    let docs = [
+        ("s1", json!({"region": "north", "amount": 30, "active": true})),
+        ("s2", json!({"region": "north", "amount": 20, "active": true})),
+        ("s3", json!({"region": "south", "amount": 90, "active": true})),
+        ("s4", json!({"region": "east", "amount": 10, "active": true})),
+        ("s5", json!({"region": "west", "amount": 70, "active": false})),
+    ];
+    for (id, doc) in docs {
+        let zdoc = ZDocBuilder::from_value(&doc);
+        store::upsert(&mut engine, &mut catalog, PREFIX, "sales", id.as_bytes(), &zdoc, true)
+            .unwrap();
+    }
+
+    let pipe = pipeline(json!([
+        {"$match": {"active": true}},
+        {"$group": {"_id": "$region", "total": {"$sum": "$amount"}, "n": {"$count": {}}}},
+        {"$sort": {"total": -1}},
+        {"$skip": 1},
+        {"$limit": 1},
+        {"$project": {"total": 1}}
+    ]));
+    let res = execute_aggregation(
+        &engine.snapshot_owned(),
+        &catalog,
+        PREFIX,
+        "sales",
+        &pipe,
+        AggregationLimits::default(),
+    )
+    .unwrap();
+    // Active totals: south=90, north=50, east=10. Skip 1 -> north=50, limit 1, project total (+ _id).
+    assert_eq!(res.rows, vec![json!({"_id": "north", "total": 50})]);
+}
+
+#[test]
+fn pipeline_lookup_sort_skip_limit_project() {
+    let dir = TempDir::new().unwrap();
+    let mut engine = open(&dir);
+    let mut catalog = Catalog::default();
+    catalog.ensure_collection(PREFIX, "users");
+    catalog.ensure_collection(PREFIX, "orders");
+    catalog
+        .add_index(PREFIX, "orders", "by_user", vec!["user_id".into()], false, None)
+        .unwrap();
+    catalog.persist(&mut engine).unwrap();
+
+    for (id, doc) in [
+        ("u1", json!({"name": "Ada", "rank": 2, "secret": "s1"})),
+        ("u2", json!({"name": "Bo", "rank": 1, "secret": "s2"})),
+        ("u3", json!({"name": "Cy", "rank": 3, "secret": "s3"})),
+    ] {
+        let zdoc = ZDocBuilder::from_value(&doc);
+        store::upsert(&mut engine, &mut catalog, PREFIX, "users", id.as_bytes(), &zdoc, true)
+            .unwrap();
+    }
+    let o1 = ZDocBuilder::from_value(&json!({"user_id": "u1", "total": 42}));
+    store::upsert(&mut engine, &mut catalog, PREFIX, "orders", b"o1", &o1, true).unwrap();
+
+    let pipe = pipeline(json!([
+        {"$match": {"rank": {"$gte": 1}}},
+        {"$lookup": {"from": "orders", "localField": "_id", "foreignField": "user_id", "as": "orders"}},
+        {"$sort": {"rank": 1}},
+        {"$skip": 1},
+        {"$limit": 1},
+        {"$project": {"secret": 0}}
+    ]));
+    let res = execute_aggregation(
+        &engine.snapshot_owned(),
+        &catalog,
+        PREFIX,
+        "users",
+        &pipe,
+        AggregationLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(res.rows.len(), 1);
+    assert_eq!(res.rows[0]["name"], json!("Ada"));
+    assert!(res.rows[0].get("secret").is_none());
+    assert_eq!(res.rows[0]["orders"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn pipeline_post_stage_validation_and_sort_memory_bound() {
+    // Invalid stage orders and mixed project must fail parse.
+    for bad in [
+        json!([{"$group": {"_id": null}}, {"$limit": 1}, {"$skip": 1}]),
+        json!([{"$group": {"_id": null}}, {"$skip": 1}, {"$sort": {"_id": 1}}]),
+        json!([{"$group": {"_id": null}}, {"$project": {"a": 1, "b": 0}}]),
+        json!([{"$group": {"_id": null}}, {"$limit": 0}]),
+        json!([{"$group": {"_id": null}}, {"$skip": -1}]),
+    ] {
+        assert!(
+            AggregationPipeline::parse(&serde_json::to_vec(&bad).unwrap()).is_err(),
+            "expected error for {bad}"
+        );
+    }
+
+    // $sort memory bound must reject cleanly.
+    let dir = TempDir::new().unwrap();
+    let mut engine = open(&dir);
+    let mut catalog = Catalog::default();
+    catalog.ensure_collection(PREFIX, "items");
+    for i in 0..20 {
+        let zdoc = ZDocBuilder::from_value(&json!({"k": format!("key-{i:04}-{}", "a".repeat(32))}));
+        store::upsert(
+            &mut engine,
+            &mut catalog,
+            PREFIX,
+            "items",
+            format!("i{i}").as_bytes(),
+            &zdoc,
+            true,
+        )
+        .unwrap();
+    }
+    let pipe = pipeline(json!([
+        {"$group": {"_id": "$k", "n": {"$count": {}}}},
+        {"$sort": {"_id": 1}}
+    ]));
+    let limits = AggregationLimits {
+        max_memory_bytes: 256,
+        ..AggregationLimits::default()
+    };
+    let err = execute_aggregation(
+        &engine.snapshot_owned(),
+        &catalog,
+        PREFIX,
+        "items",
+        &pipe,
+        limits,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("exceeds 256 bytes"),
+        "got: {err}"
+    );
+}
