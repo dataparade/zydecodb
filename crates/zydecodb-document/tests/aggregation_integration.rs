@@ -424,3 +424,119 @@ fn large_terminal_array_sums_correctly() {
         vec![json!({"_id": null, "t": expected, "n": 50_000})]
     );
 }
+
+#[test]
+fn group_min_max_avg_numbers_strings_nulls_and_missing() {
+    let dir = TempDir::new().unwrap();
+    let mut engine = open(&dir);
+    let mut catalog = Catalog::default();
+    catalog.ensure_collection(PREFIX, "metrics");
+
+    let docs = [
+        json!({"team": "a", "score": 10, "ts": "2026-12-01T00:00:00Z"}),
+        json!({"team": "a", "score": 20.5, "ts": "2026-12-03T00:00:00Z"}),
+        json!({"team": "a", "score": null, "ts": "2026-12-02T00:00:00Z"}),
+        json!({"team": "a", "ts": null}),
+        // Team "b" has only null/non-numeric scores and missing ts -> all return null.
+        json!({"team": "b", "score": null}),
+        json!({"team": "b", "score": "bad"}),
+        // Team "c" tests array fan-out on score.
+        json!({"team": "c", "score": [2, 4, 6], "ts": "2026-12-08T00:00:00Z"}),
+    ];
+    for (i, d) in docs.into_iter().enumerate() {
+        let zdoc = ZDocBuilder::from_value(&d);
+        store::upsert(
+            &mut engine,
+            &mut catalog,
+            PREFIX,
+            "metrics",
+            format!("m{i}").as_bytes(),
+            &zdoc,
+            true,
+        )
+        .unwrap();
+    }
+
+    let p = pipeline(json!([
+        {"$group": {
+            "_id": "$team",
+            "min_score": {"$min": "$score"},
+            "max_score": {"$max": "$score"},
+            "avg_score": {"$avg": "$score"},
+            "min_ts": {"$min": "$ts"},
+            "max_ts": {"$max": "$ts"}
+        }}
+    ]));
+    let res = execute_aggregation(
+        &engine.snapshot_owned(),
+        &catalog,
+        PREFIX,
+        "metrics",
+        &p,
+        AggregationLimits::default(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        res.rows,
+        vec![
+            json!({
+                "_id": "a",
+                "min_score": 10,
+                "max_score": 20.5,
+                "avg_score": 15.25,
+                "min_ts": "2026-12-01T00:00:00Z",
+                "max_ts": "2026-12-03T00:00:00Z"
+            }),
+            json!({
+                "_id": "b",
+                "min_score": "bad",
+                "max_score": "bad",
+                "avg_score": null,
+                "min_ts": null,
+                "max_ts": null
+            }),
+            json!({
+                "_id": "c",
+                "min_score": 2,
+                "max_score": 6,
+                "avg_score": 4.0,
+                "min_ts": "2026-12-08T00:00:00Z",
+                "max_ts": "2026-12-08T00:00:00Z"
+            }),
+        ]
+    );
+}
+
+#[test]
+fn group_min_max_enforces_max_memory_bytes_on_large_strings() {
+    let dir = TempDir::new().unwrap();
+    let mut engine = open(&dir);
+    let mut catalog = Catalog::default();
+    catalog.ensure_collection(PREFIX, "strings");
+
+    let big = "z".repeat(4096);
+    let zdoc = ZDocBuilder::from_value(&json!({"g": "k", "s": big}));
+    store::upsert(&mut engine, &mut catalog, PREFIX, "strings", b"s1", &zdoc, true).unwrap();
+
+    let p = pipeline(json!([
+        {"$group": {"_id": "$g", "hi": {"$max": "$s"}}}
+    ]));
+    let limits = AggregationLimits {
+        max_memory_bytes: 1024,
+        ..AggregationLimits::default()
+    };
+    let err = execute_aggregation(
+        &engine.snapshot_owned(),
+        &catalog,
+        PREFIX,
+        "strings",
+        &p,
+        limits,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("exceeds 1024 bytes"),
+        "expected memory limit error, got: {err}"
+    );
+}

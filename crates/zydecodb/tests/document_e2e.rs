@@ -1133,3 +1133,164 @@ fn directional_index_streams_desc_sort_over_wire() {
     *shutdown.lock().unwrap() = true;
     handle.join().unwrap();
 }
+
+#[test]
+fn add_to_set_and_pull_over_wire_and_in_transaction() {
+    let (addr, shutdown, handle) = spawn_ephemeral_server();
+    let mut s = connect(addr);
+
+    doc_put(
+        &mut s,
+        "conversations",
+        b"c1",
+        r#"{"title":"mix","track_ids":["t1"]}"#,
+    );
+
+    // 1. UpdateOne with $addToSet (duplicate + new).
+    let upd_dup = roundtrip(
+        &mut s,
+        &RequestEnvelope::new(
+            Command::Update,
+            wire::UpdatePayload {
+                collection: "conversations".into(),
+                filter: br#"{"_id":"c1"}"#.to_vec(),
+                update: br#"{"$addToSet":{"track_ids":"t1"}}"#.to_vec(),
+                multi: false,
+                relaxed: false,
+                upsert: false,
+            }
+            .encode(),
+        ),
+    );
+    assert_eq!(upd_dup.status, Status::Ok);
+
+    let upd_new = roundtrip(
+        &mut s,
+        &RequestEnvelope::new(
+            Command::Update,
+            wire::UpdatePayload {
+                collection: "conversations".into(),
+                filter: br#"{"_id":"c1"}"#.to_vec(),
+                update: br#"{"$addToSet":{"track_ids":"t2"}}"#.to_vec(),
+                multi: false,
+                relaxed: false,
+                upsert: false,
+            }
+            .encode(),
+        ),
+    );
+    assert_eq!(upd_new.status, Status::Ok);
+
+    let docs = find(&mut s, "conversations", r#"{"_id":"c1"}"#);
+    assert_eq!(docs[0]["track_ids"], serde_json::json!(["t1", "t2"]));
+
+    // 2. DocUpdateIfMatch with $pull standalone.
+    let get = roundtrip(
+        &mut s,
+        &RequestEnvelope::new(
+            Command::DocGetRev,
+            wire::encode_doc_get_rev("conversations", b"c1"),
+        ),
+    );
+    assert_eq!(get.status, Status::Ok);
+    let (_body, rev) = wire::decode_doc_get_rev_response(&get.payload).unwrap();
+
+    let pull = roundtrip(
+        &mut s,
+        &RequestEnvelope::new(
+            Command::DocUpdateIfMatch,
+            wire::DocUpdateIfMatchPayload {
+                collection: "conversations".into(),
+                doc_id: b"c1".to_vec(),
+                update: br#"{"$pull":{"track_ids":"t1"}}"#.to_vec(),
+                relaxed: false,
+                if_match: rev,
+            }
+            .encode(),
+        ),
+    );
+    assert_eq!(pull.status, Status::Ok);
+    let docs = find(&mut s, "conversations", r#"{"_id":"c1"}"#);
+    assert_eq!(docs[0]["track_ids"], serde_json::json!(["t2"]));
+
+    // 3. Inside a transaction: DocGetRev -> DocUpdateIfMatch ($addToSet + $pull) -> Commit.
+    let begin = roundtrip(&mut s, &RequestEnvelope::new(Command::Begin, vec![]));
+    assert_eq!(begin.status, Status::Ok);
+
+    let tx_get = roundtrip(
+        &mut s,
+        &RequestEnvelope::new(
+            Command::DocGetRev,
+            wire::encode_doc_get_rev("conversations", b"c1"),
+        ),
+    );
+    assert_eq!(tx_get.status, Status::Ok);
+    let (_body, tx_rev) = wire::decode_doc_get_rev_response(&tx_get.payload).unwrap();
+
+    let tx_add = roundtrip(
+        &mut s,
+        &RequestEnvelope::new(
+            Command::DocUpdateIfMatch,
+            wire::DocUpdateIfMatchPayload {
+                collection: "conversations".into(),
+                doc_id: b"c1".to_vec(),
+                update: br#"{"$addToSet":{"track_ids":"t3"},"$pull":{"track_ids":"t2"}}"#.to_vec(),
+                relaxed: false,
+                if_match: tx_rev,
+            }
+            .encode(),
+        ),
+    );
+    assert_eq!(tx_add.status, Status::Ok);
+
+    let commit = roundtrip(&mut s, &RequestEnvelope::new(Command::Commit, vec![]));
+    assert_eq!(commit.status, Status::Ok);
+
+    let docs = find(&mut s, "conversations", r#"{"_id":"c1"}"#);
+    assert_eq!(docs[0]["track_ids"], serde_json::json!(["t3"]));
+
+    *shutdown.lock().unwrap() = true;
+    handle.join().unwrap();
+}
+
+#[test]
+fn aggregate_min_max_avg_over_wire() {
+    let (addr, shutdown, handle) = spawn_ephemeral_server();
+    let mut s = connect(addr);
+
+    for (id, body) in [
+        ("a1", r#"{"user":"u1","cv_score":80,"created_at":"2026-12-01"}"#),
+        ("a2", r#"{"user":"u1","cv_score":90,"created_at":"2026-12-08"}"#),
+        ("a3", r#"{"user":"u2","cv_score":null,"created_at":"2026-12-05"}"#),
+    ] {
+        doc_put(&mut s, "analyses", id.as_bytes(), body);
+    }
+
+    let rows = aggregate(
+        &mut s,
+        "analyses",
+        r#"[{"$group":{"_id":"$user","min_score":{"$min":"$cv_score"},"max_score":{"$max":"$cv_score"},"avg_score":{"$avg":"$cv_score"},"latest":{"$max":"$created_at"}}}]"#,
+    );
+    assert_eq!(
+        rows,
+        vec![
+            serde_json::json!({
+                "_id": "u1",
+                "min_score": 80,
+                "max_score": 90,
+                "avg_score": 85.0,
+                "latest": "2026-12-08"
+            }),
+            serde_json::json!({
+                "_id": "u2",
+                "min_score": null,
+                "max_score": null,
+                "avg_score": null,
+                "latest": "2026-12-05"
+            })
+        ]
+    );
+
+    *shutdown.lock().unwrap() = true;
+    handle.join().unwrap();
+}

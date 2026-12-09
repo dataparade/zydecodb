@@ -117,6 +117,9 @@ pub enum AccumulatorOp {
     Sum(String),
     Count,
     Size(String),
+    Min(String),
+    Max(String),
+    Avg(String),
 }
 
 /// Completed aggregation rows and accounting needed by a future wire encoder.
@@ -387,6 +390,18 @@ fn parse_group(value: &Value) -> DocResult<GroupSpec> {
                 }
                 AccumulatorOp::Count
             }
+            "$min" => AccumulatorOp::Min(parse_field_reference(
+                operand,
+                &format!("'{output_field}.$min'"),
+            )?),
+            "$max" => AccumulatorOp::Max(parse_field_reference(
+                operand,
+                &format!("'{output_field}.$max'"),
+            )?),
+            "$avg" => AccumulatorOp::Avg(parse_field_reference(
+                operand,
+                &format!("'{output_field}.$avg'"),
+            )?),
             _ => {
                 return Err(bad_aggregation(format!(
                     "unsupported accumulator '{operator}'"
@@ -408,11 +423,34 @@ struct GroupState {
     accumulators: Vec<AccumulatorState>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum AccumulatorState {
     Sum(SumState),
     Count(i64),
     Size(i64),
+    Min(Option<ExtremumState>),
+    Max(Option<ExtremumState>),
+    Avg(AvgState),
+}
+
+#[derive(Debug, Clone)]
+struct ExtremumState {
+    encoded: Vec<u8>,
+    value: Value,
+}
+
+impl ExtremumState {
+    fn heap_bytes(&self) -> usize {
+        self.encoded
+            .len()
+            .saturating_add(self.value.as_str().map(str::len).unwrap_or(0))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AvgState {
+    sum: f64,
+    count: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -427,10 +465,19 @@ impl AccumulatorState {
             AccumulatorOp::Sum(_) => Self::Sum(SumState::Integer(0)),
             AccumulatorOp::Count => Self::Count(0),
             AccumulatorOp::Size(_) => Self::Size(0),
+            AccumulatorOp::Min(_) => Self::Min(None),
+            AccumulatorOp::Max(_) => Self::Max(None),
+            AccumulatorOp::Avg(_) => Self::Avg(AvgState { sum: 0.0, count: 0 }),
         }
     }
 
-    fn update(&mut self, spec: &AccumulatorSpec, root: ValueView<'_>) -> DocResult<()> {
+    fn update(
+        &mut self,
+        spec: &AccumulatorSpec,
+        root: ValueView<'_>,
+        memory_bytes: &mut usize,
+        max_memory_bytes: usize,
+    ) -> DocResult<()> {
         match (self, &spec.op) {
             (AccumulatorState::Count(count), AccumulatorOp::Count) => {
                 *count = count
@@ -456,6 +503,38 @@ impl AccumulatorState {
                     Ok(())
                 })?;
             }
+            (AccumulatorState::Min(cur), AccumulatorOp::Min(path)) => {
+                let segments: Vec<&str> = path.split('.').collect();
+                for_each_at_path(root, &segments, 0, &mut |value| {
+                    extremum_add_terminal(
+                        cur,
+                        value,
+                        segments.len(),
+                        true,
+                        memory_bytes,
+                        max_memory_bytes,
+                    )
+                })?;
+            }
+            (AccumulatorState::Max(cur), AccumulatorOp::Max(path)) => {
+                let segments: Vec<&str> = path.split('.').collect();
+                for_each_at_path(root, &segments, 0, &mut |value| {
+                    extremum_add_terminal(
+                        cur,
+                        value,
+                        segments.len(),
+                        false,
+                        memory_bytes,
+                        max_memory_bytes,
+                    )
+                })?;
+            }
+            (AccumulatorState::Avg(avg), AccumulatorOp::Avg(path)) => {
+                let segments: Vec<&str> = path.split('.').collect();
+                for_each_at_path(root, &segments, 0, &mut |value| {
+                    avg_add_terminal(avg, value, segments.len())
+                })?;
+            }
             _ => return Err(DocError::Corrupt("aggregation accumulator mismatch".into())),
         }
         Ok(())
@@ -469,6 +548,19 @@ impl AccumulatorState {
             AccumulatorState::Sum(SumState::Float(sum)) => Number::from_f64(sum)
                 .map(Value::Number)
                 .ok_or_else(|| bad_aggregation("$sum produced a non-finite number")),
+            AccumulatorState::Min(cur) | AccumulatorState::Max(cur) => {
+                Ok(cur.map(|e| e.value).unwrap_or(Value::Null))
+            }
+            AccumulatorState::Avg(avg) => {
+                if avg.count == 0 {
+                    Ok(Value::Null)
+                } else {
+                    let mean = avg.sum / avg.count as f64;
+                    Number::from_f64(mean)
+                        .map(Value::Number)
+                        .ok_or_else(|| bad_aggregation("$avg produced a non-finite number"))
+                }
+            }
         }
     }
 }
@@ -498,6 +590,145 @@ fn sum_add_terminal(sum: &mut SumState, value: ValueView<'_>, depth: usize) -> D
     } else {
         sum.add(value)
     }
+}
+
+/// Terminal handler for `$avg`: fans out over arrays like `$sum`, skipping
+/// non-numeric and null values.
+fn avg_add_terminal(avg: &mut AvgState, value: ValueView<'_>, depth: usize) -> DocResult<()> {
+    if depth > MAX_ACCUMULATOR_PATH_DEPTH {
+        return Err(DocError::Corrupt(
+            "accumulator path exceeds maximum depth".into(),
+        ));
+    }
+    if let Some(arr) = value.as_array() {
+        for i in 0..arr.len() {
+            let Some(elem) = arr.get(i) else {
+                return Err(DocError::Corrupt("truncated ZDoc array element".into()));
+            };
+            avg_add_terminal(avg, elem, depth + 1)?;
+        }
+        Ok(())
+    } else {
+        match value.type_byte() {
+            TYPE_I64 => {
+                let n = value
+                    .as_i64()
+                    .ok_or_else(|| DocError::Corrupt("truncated ZDoc integer".into()))?;
+                avg.sum += n as f64;
+                ensure_finite(avg.sum, "$avg")?;
+                avg.count = avg
+                    .count
+                    .checked_add(1)
+                    .ok_or_else(|| bad_aggregation("$avg count overflow"))?;
+            }
+            TYPE_F64 => {
+                let n = value
+                    .as_f64()
+                    .ok_or_else(|| DocError::Corrupt("truncated ZDoc float".into()))?;
+                ensure_finite(n, "$avg input")?;
+                avg.sum += n;
+                ensure_finite(avg.sum, "$avg")?;
+                avg.count = avg
+                    .count
+                    .checked_add(1)
+                    .ok_or_else(|| bad_aggregation("$avg count overflow"))?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// Terminal handler for `$min`/`$max`: fans out over arrays, ignores null and
+/// non-scalar values, compares scalars using deterministic `encoding::encode_view`
+/// order, and charges retained heap bytes against `max_memory_bytes`.
+fn extremum_add_terminal(
+    cur: &mut Option<ExtremumState>,
+    value: ValueView<'_>,
+    depth: usize,
+    is_min: bool,
+    memory_bytes: &mut usize,
+    max_memory_bytes: usize,
+) -> DocResult<()> {
+    if depth > MAX_ACCUMULATOR_PATH_DEPTH {
+        return Err(DocError::Corrupt(
+            "accumulator path exceeds maximum depth".into(),
+        ));
+    }
+    if let Some(arr) = value.as_array() {
+        for i in 0..arr.len() {
+            let Some(elem) = arr.get(i) else {
+                return Err(DocError::Corrupt("truncated ZDoc array element".into()));
+            };
+            extremum_add_terminal(cur, elem, depth + 1, is_min, memory_bytes, max_memory_bytes)?;
+        }
+        return Ok(());
+    }
+    let ctx = if is_min { "$min" } else { "$max" };
+    let scalar = match value.type_byte() {
+        TYPE_BOOL_FALSE => Value::Bool(false),
+        TYPE_BOOL_TRUE => Value::Bool(true),
+        TYPE_I64 => Value::Number(Number::from(
+            value
+                .as_i64()
+                .ok_or_else(|| DocError::Corrupt("truncated ZDoc integer".into()))?,
+        )),
+        TYPE_F64 => {
+            let n = value
+                .as_f64()
+                .ok_or_else(|| DocError::Corrupt("truncated ZDoc float".into()))?;
+            ensure_finite(n, ctx)?;
+            Value::Number(
+                Number::from_f64(n)
+                    .ok_or_else(|| bad_aggregation(format!("{ctx} input must be finite")))?,
+            )
+        }
+        TYPE_STRING => Value::String(
+            value
+                .as_str()
+                .ok_or_else(|| DocError::Corrupt("invalid ZDoc string".into()))?
+                .to_string(),
+        ),
+        // Null and objects do not participate in $min/$max.
+        TYPE_NULL | TYPE_OBJECT => return Ok(()),
+        other => {
+            return Err(DocError::Corrupt(format!("unknown ZDoc type byte {other}")));
+        }
+    };
+
+    let mut encoded = Vec::new();
+    encoding::encode_view(Some(&value), &mut encoded);
+
+    let should_replace = match cur {
+        None => true,
+        Some(existing) => {
+            if is_min {
+                encoded < existing.encoded
+            } else {
+                encoded > existing.encoded
+            }
+        }
+    };
+    if should_replace {
+        let candidate = ExtremumState {
+            encoded,
+            value: scalar,
+        };
+        let old_bytes = cur.as_ref().map(ExtremumState::heap_bytes).unwrap_or(0);
+        let new_bytes = candidate.heap_bytes();
+        let next_memory = memory_bytes
+            .saturating_sub(old_bytes)
+            .checked_add(new_bytes)
+            .ok_or_else(|| bad_aggregation("memory accounting overflow"))?;
+        if next_memory > max_memory_bytes {
+            return Err(bad_aggregation(format!(
+                "group state exceeds {max_memory_bytes} bytes"
+            )));
+        }
+        *memory_bytes = next_memory;
+        *cur = Some(candidate);
+    }
+    Ok(())
 }
 
 /// Visit every value reachable at a dotted path, fanning out over arrays at
@@ -711,7 +942,12 @@ impl<'a> GroupEngine<'a> {
             .get_mut(&encoded_key)
             .ok_or_else(|| DocError::Corrupt("aggregation group disappeared".into()))?;
         for (accumulator, spec) in state.accumulators.iter_mut().zip(&self.spec.accumulators) {
-            accumulator.update(spec, root)?;
+            accumulator.update(
+                spec,
+                root,
+                &mut self.memory_bytes,
+                self.limits.max_memory_bytes,
+            )?;
         }
         Ok(())
     }
@@ -1025,7 +1261,10 @@ mod tests {
         assert!(parse(json!([{"$group": {"_id": "$a..b"}}])).is_err());
         assert!(parse(json!([{"$group": {"_id": null, "n": {"$sum": 1}}}])).is_err());
         assert!(parse(json!([{"$group": {"_id": null, "n": {"$count": 1}}}])).is_err());
-        assert!(parse(json!([{"$group": {"_id": null, "n": {"$avg": "$x"}}}])).is_err());
+        assert!(parse(json!([{"$group": {"_id": null, "n": {"$min": 1}}}])).is_err());
+        assert!(parse(json!([{"$group": {"_id": null, "n": {"$max": "x"}}}])).is_err());
+        assert!(parse(json!([{"$group": {"_id": null, "n": {"$avg": 1}}}])).is_err());
+        assert!(parse(json!([{"$group": {"_id": null, "n": {"$stdDevPop": "$x"}}}])).is_err());
     }
 
     #[test]
